@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "Ghosthand",
+  "version": "0.4.0",
+  "description": "A visible virtual cursor and DOM reader that lets a local agent read pages and drive them with trusted input.",
+  "minimum_chrome_version": "121",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Ghosthand",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    },
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "activeTab",
+    "alarms",
+    "debugger"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content/agent.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6lzNhT9R1k0CUavjZ5t3fmbMIP8UkH4qB+2GWCA5rPgoPJKpL9eGuOcv6bry21zHqtbMKmgSWuvQWemrfrkNc21pO+2ZF0mqOt7Inl/+71nVrjTL+PEwKjn5W98lJ/b74MQFVXrLZItBkGRoAQGFP3uiVOdqiFswrS1g8Bh+/ttHorIusX4U8WzccO6/RMCK53E2B55EU4o4bV7tXkMUofELxnWeZl09svDAfpTDvyzYrzffepDIGMpCidrF2HDre3QuBkXTm4d7YNalH3PZXSDDXOniwUtg6xwQGG4yk+xV8TN+y7SvPsEUCBZu2S0RzAM2nQMcOZXGnwsUoz771wIDAQAB"
+}

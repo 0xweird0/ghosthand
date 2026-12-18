@@ -1,0 +1,18 @@
+# private signing key — never commit or publish
+keys/*.pem
+keys/*.der
+
+node_modules/
+dist/
+*.crx
+*.log
+.DS_Store
+__pycache__/
+
+# personal notes and local config
+downloads.md
+.env*
+config.json
+
+# local words for the demo privacy check
+tools/demo/private-words.txt

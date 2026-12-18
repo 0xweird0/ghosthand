@@ -1,0 +1,82 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Ghosthand</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; width: 300px; padding: 16px;
+      background: #0b1220; color: #e2e8f0;
+      font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+    header img { width: 40px; height: 40px; flex: none; }
+    h1 { margin: 0; font-size: 17px; letter-spacing: -.01em; line-height: 1.15; }
+    h1 span { color: #38bdf8; }
+    .tag { margin: 2px 0 0; color: #94a3b8; font-size: 12px; }
+
+    .status {
+      display: flex; align-items: center; gap: 9px; padding: 9px 12px; margin-bottom: 12px; white-space: nowrap;
+      background: #0f1b2d; border: 1px solid #24344d; border-radius: 10px; font-size: 12px; color: #cbd5e1;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex: none; }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 9px #22c55e; }
+    .dot.bad { background: #ef4444; box-shadow: 0 0 9px #ef4444; }
+    .dot.wait { background: #f59e0b; box-shadow: 0 0 9px #f59e0b; }
+
+    .btn {
+      display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 12px; margin-top: 8px;
+      background: #111c2e; color: #e2e8f0; border: 1px solid #24344d; border-radius: 10px;
+      font: inherit; text-align: left; cursor: pointer;
+      transition: border-color .12s, background .12s, transform .12s;
+    }
+    .btn:hover { border-color: #38bdf8; background: #14223a; }
+    .btn:active { transform: translateY(1px); }
+    .btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+    .btn svg { width: 20px; height: 20px; flex: none; color: #38bdf8; }
+    .btn .txt { flex: 1; min-width: 0; }
+    .btn .label { display: block; font-weight: 600; font-size: 13px; }
+    .btn .sub { display: block; color: #94a3b8; font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .btn .go { width: 14px; height: 14px; color: #64748b; }
+    .btn:hover .go { color: #38bdf8; }
+
+    footer { margin-top: 12px; text-align: center; color: #64748b; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <header>
+    <img src="icons/icon-48.png" alt="">
+    <div>
+      <h1>Ghost<span>hand</span></h1>
+      <p class="tag">Virtual cursor for your local agent</p>
+    </div>
+  </header>
+
+  <div class="status" id="status" title="Open settings">
+    <div class="dot" id="dot"></div>
+    <div id="statusText">Checking…</div>
+  </div>
+
+  <button class="btn" id="settings">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+    </svg>
+    <span class="txt"><span class="label">Settings</span><span class="sub">Pairing and cursor speed</span></span>
+    <svg class="go" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg>
+  </button>
+
+  <button class="btn" id="github">
+    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+    </svg>
+    <span class="txt"><span class="label">Star on GitHub</span><span class="sub" id="repoName">0xweird0/ghosthand</span></span>
+    <svg class="go" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h7v7M13 3L5 11"/></svg>
+  </button>
+
+  <footer id="version"></footer>
+  <script src="popup.js"></script>
+</body>
+</html>

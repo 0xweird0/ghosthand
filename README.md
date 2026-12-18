@@ -1,0 +1,248 @@
+<div align="center">
+
+<img src="docs/logo.png" alt="Ghosthand logo: a glowing cursor with motion trails" width="120">
+
+# Ghosthand
+
+**Give your AI agent eyes and a visible hand in your browser.**
+
+A Chromium extension plus a small local bridge. Any agent that speaks MCP can read
+a page as compact text, then click, type, drag and draw on it with a cursor you can watch.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6.svg)](LICENSE)
+![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-0f172a.svg)
+![MCP](https://img.shields.io/badge/MCP-stdio-d97757.svg)
+![Local only](https://img.shields.io/badge/runs-100%25%20local-22c55e.svg)
+
+[Install](#install) · [Demos](#demos) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety-first)
+
+![Claude Code with Claude Haiku plays six opening moves against a chess.com bot, reading the board and dragging pieces with a visible cursor](docs/demo-chess.gif)
+
+<sub>Claude Haiku plays a chess.com bot in a real browser: it reads the board and drags the pieces itself.<br>
+A real Claude Code session. The terminal is redrawn from the session and idle time is cut.</sub>
+
+</div>
+
+## Features
+
+| | |
+|---|---|
+| 👀 **Readable pages** | The agent gets a short outline with element refs, like `[14] button "Sign In"`, instead of raw HTML. An interactive-only mode cuts it down further. |
+| 🖱️ **A cursor you can watch** | Every action glides a visible cursor to its target and rings it first, so you always see what the agent is doing. |
+| ✅ **Real, trusted input** | Clicks, keys and typing go through the DevTools protocol, so they work on canvas apps, React forms and sites that ignore fake events. |
+| ✏️ **Drag and draw** | Drag pieces, sliders and items, or draw strokes on a canvas, with `drag`. Click anywhere by coordinates when there's no element to point at. |
+| 🧩 **Works with any MCP agent** | Claude Code, OpenCode, or any client that runs MCP servers over stdio. Several sessions can share one browser. |
+| 🔒 **Local only** | The extension talks only to a bridge on your machine, protected by a token. No account, no telemetry, no cloud. |
+| 🙈 **Masks secrets** | Password, one-time code and card fields are masked in page snapshots. |
+| 📸 **Screenshots and JS** | Capture the tab as an image, or run JavaScript in the page when the outline isn't enough. |
+
+## Safety first
+
+A connected agent can read and control **every site you are logged into** in that
+browser, and the `eval` tool runs any JavaScript in the page.
+
+- Use a **separate browser profile** without your email, banking or other important accounts.
+- Web pages can contain text written to trick an agent (prompt injection). Watch what it
+  does and require approval for sensitive actions in your agent.
+- Keep the bridge token private. Any local program that has it can send commands.
+- Ghosthand itself sends nothing to a third party, but **your agent may send page content
+  and screenshots to its model provider**.
+- Password, one-time code, card number and card security code fields are masked in
+  snapshots when the page marks them up correctly. They are not protected from `eval`,
+  and anything visible on screen can appear in screenshots.
+
+To stop it, disable the extension at `chrome://extensions` or stop the bridge.
+
+## Requirements
+
+- Chromium, Chrome or another Chromium-based browser, version 121 or later
+- A current version of Node.js, with npm
+- An agent that supports MCP over stdio
+
+Developed on Linux. Other systems are untested.
+
+## Install
+
+**1. Get the code and install the bridge**
+
+```sh
+git clone https://github.com/0xweird0/ghosthand.git
+cd ghosthand/bridge
+npm install
+node server.mjs --print-token
+```
+
+Copy the token it prints. It is stored in `~/.config/ghosthand/config.json`.
+
+**2. Load the extension**
+
+1. Open `chrome://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and pick the `extension/` folder.
+
+**3. Pair them**
+
+Open the extension's **Options**, paste the token and click **Save**.
+
+**4. Connect your agent**
+
+Your agent starts the bridge itself. Use the absolute path to `server.mjs`.
+
+<details open>
+<summary><b>Claude Code</b></summary>
+
+```sh
+claude mcp add ghosthand -- node /path/to/ghosthand/bridge/server.mjs
+```
+
+</details>
+
+<details>
+<summary><b>OpenCode</b></summary>
+
+Add to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "ghosthand": {
+        "type": "local",
+        "command": ["node", "/path/to/ghosthand/bridge/server.mjs"],
+        "codemode": false,
+        "timeout": { "startup": 20000, "catalog": 20000 }
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><b>Other MCP clients</b></summary>
+
+Many clients use this format:
+
+```json
+{
+  "mcpServers": {
+    "ghosthand": {
+      "command": "node",
+      "args": ["/path/to/ghosthand/bridge/server.mjs"]
+    }
+  }
+}
+```
+
+</details>
+
+**5. Try it**
+
+Start your agent. The extension popup should say **Connected to bridge**. Then ask:
+
+> Use ghosthand to open example.com and tell me what's on the page.
+
+## Demos
+
+**Getting past dark patterns.** On a fictional airline site, Claude gets past a cookie wall
+and a fake "prices are changing" pop-up, then unticks €64 of pre-selected extras, so the
+total drops from €253 to €189.
+
+![Claude Code books the cheapest flight on a fictional airline site, getting past a cookie wall and a fake "prices are changing" pop-up, and unticks two pre-selected extras so the total drops from €253 to €189](docs/demo-trap.gif)
+
+**Drawing on a canvas.** The canvas ignores synthetic events, so this only works because
+Ghosthand sends real mouse input. Claude plans the strokes and draws them with `drag`.
+
+![Claude Code draws a waving ghost on a canvas drawing app and signs it "Claude"](docs/demo-draw.gif)
+
+**Finding a deal on Google.** Recorded in a real browser: Claude types the search, opens
+Shopping, turns on "On sale", compares the offers and picks one.
+
+![Claude Code searches Google for laptops, filters Shopping results to items on sale, and recommends a discounted laptop](docs/demo-google.gif)
+
+**How the chess demo works.** Ghosthand's page outline can't see chess.com's board, since
+the pieces are unlabelled elements. So Claude reads the position with `eval` and moves
+pieces with `drag`, using the same real mouse input a person would.
+
+### With OpenCode
+
+The same setup works with [OpenCode](https://opencode.ai), here with its free
+`deepseek-v4.1-flash-free` model.
+
+<table><tr>
+<td width="50%"><b>Drawing</b><br><img src="docs/demo-draw-opencode.gif" alt="OpenCode draws a waving ghost on a canvas and signs it Claude"></td>
+<td width="50%"><b>Chess</b><br><img src="docs/demo-chess-opencode.gif" alt="OpenCode plays six opening moves against a chess.com bot"></td>
+</tr></table>
+
+All demos are real agent sessions with idle time cut, and the drawing one is played at 2×.
+The terminals are redrawn from each session. The booking and drawing sites are fictional;
+the chess and Google demos ran on the real sites in a real browser, cropped so no account
+details show.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `status` | Show the bridge and extension connection state |
+| `tabs` | List, open, activate or close tabs |
+| `navigate` | Go to a URL and wait for it to load |
+| `snapshot` | Read the page as a text tree with refs (`mode`, `viewportOnly`) |
+| `click` | Glide the cursor to an element, or to `x`/`y` coordinates, and click |
+| `drag` | Press, move and release: move pieces, drag sliders, draw on a canvas |
+| `type` | Fill a field, with optional submit |
+| `key` | Press a key or combo: `Enter`, `Control+a`, `Shift+Tab`, `F5`, … |
+| `hover` | Reveal menus and tooltips |
+| `scroll` | Scroll the page or an element |
+| `screenshot` | Capture the tab as an inline image and a saved file |
+| `eval` | Run JavaScript in the page |
+| `wait_for` | Wait for text or a selector |
+| `highlight` | Point at an element without clicking |
+
+`click`, `drag`, `type`, `hover` and `scroll` accept `speed: "normal" | "fast" | "instant"`.
+The default comes from the extension options.
+
+## How it works
+
+```
+agent ──MCP/stdio──> bridge ──ws://127.0.0.1:8765──> service worker ──> content script
+                                                                        ├─ snapshot()
+                                                                        ├─ cursor glide + click
+                                                                        └─ type / key / scroll
+```
+
+- **Reading:** the content script turns the visible DOM into a compact tree.
+  `mode: "interactive"` returns only actionable elements and headings, and
+  `viewportOnly: true` skips off-screen content.
+- **Cursor:** an SVG arrow in a shadow root that ignores pointer events, so it never
+  blocks the page.
+- **Input:** sent through `chrome.debugger`. If the debugger can't attach, Ghosthand falls
+  back to synthetic DOM events and reports `trusted: false`.
+
+The architecture was informed by studying the Claude for Chrome extension. This is an
+independent implementation with no code copied, and it is not affiliated with Anthropic.
+
+## Limits
+
+- Refs belong to one page load. Take a new snapshot after navigating.
+- Iframes are listed, but their contents are not included in the page snapshot.
+- Browser pages such as `chrome://` and the Chrome Web Store can't be read or controlled.
+- Screenshots are saved in the system temp folder under `ghosthand/shots` (newest 40, up to 6 hours).
+- Several agent sessions can share one browser. The first bridge owns the port and the
+  others relay through it.
+
+## Troubleshooting
+
+| Popup says | Try |
+|---|---|
+| Not paired | Paste the token in the extension options |
+| Waiting for the bridge | Start your agent, or run `node server.mjs` in `bridge/` |
+| Bridge rejected the token | Run `node server.mjs --print-token` and paste it again |
+| Another copy is already connected | Disable the duplicate extension or close the other browser |
+
+## Development
+
+See [DEVELOPMENT.md](DEVELOPMENT.md) for the project layout, tests, builds and releases.
+
+## License
+
+[MIT](LICENSE) © [0xweird0](https://github.com/0xweird0)

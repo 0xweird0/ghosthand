@@ -1,0 +1,79 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Ghosthand — Options</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; padding: 32px; min-height: 100vh;
+      background: #0b1220; color: #e2e8f0;
+      font: 14px/1.55 ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    .wrap { max-width: 620px; margin: 0 auto; }
+    h1 { font-size: 20px; margin: 0 0 4px; letter-spacing: -.01em; }
+    h1 span { color: #38bdf8; }
+    .sub { color: #94a3b8; margin: 0 0 26px; font-size: 13px; }
+    label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #94a3b8; margin: 18px 0 6px; }
+    input, select {
+      width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px;
+      background: #111c2e; border: 1px solid #24344d; color: #e2e8f0;
+      font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    input:focus { outline: none; border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,.15); }
+    .row { display: flex; gap: 8px; align-items: center; }
+    button {
+      padding: 10px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+      background: #38bdf8; color: #04121f; border: none;
+    }
+    button.ghost { background: #16243a; color: #cbd5e1; border: 1px solid #24344d; }
+    button:hover { filter: brightness(1.08); }
+    .status {
+      margin-top: 26px; padding: 14px 16px; border-radius: 10px;
+      background: #0f1b2d; border: 1px solid #24344d; font-size: 13px;
+      display: flex; gap: 10px; align-items: center;
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; flex: none; }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+    .dot.bad { background: #ef4444; box-shadow: 0 0 10px #ef4444; }
+    .dot.wait { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
+    code { background: #111c2e; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    .hint { color: #64748b; font-size: 12px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Ghost<span>hand</span></h1>
+    <p class="sub">Virtual cursor + DOM bridge for your local agent.</p>
+
+    <label for="url">Bridge URL</label>
+    <input id="url" spellcheck="false" placeholder="ws://127.0.0.1:8765">
+
+    <label for="token">Token</label>
+    <div class="row">
+      <input id="token" spellcheck="false" placeholder="paste the token the bridge printed">
+      <button class="ghost" id="gen" title="Generate a token">Generate</button>
+    </div>
+    <p class="hint">The bridge prints its token on first run (also stored in <code>~/.config/ghosthand/config.json</code>).</p>
+
+    <label for="speed">Cursor speed</label>
+    <select id="speed">
+      <option value="normal">Normal — visible glide</option>
+      <option value="fast">Fast — ~3× quicker glide</option>
+      <option value="instant">Instant — no animation (fastest)</option>
+    </select>
+    <p class="hint">Agents can also override this per call with <code>speed</code>.</p>
+
+    <div class="row" style="margin-top:24px">
+      <button id="save">Save</button>
+      <button class="ghost" id="reconnect">Reconnect</button>
+    </div>
+
+    <div class="status">
+      <div class="dot" id="dot"></div>
+      <div id="statusText">Checking…</div>
+    </div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>

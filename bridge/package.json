@@ -1,0 +1,17 @@
+{
+  "name": "ghosthand-bridge",
+  "version": "0.4.0",
+  "author": "0xweird0 (https://github.com/0xweird0)",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "WebSocket <-> MCP bridge for the Ghosthand browser extension",
+  "bin": { "ghosthand-bridge": "./server.mjs" },
+  "scripts": {
+    "start": "node server.mjs",
+    "token": "node server.mjs --print-token"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
