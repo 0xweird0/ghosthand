@@ -201,6 +201,18 @@ details show.
 `click`, `drag`, `type`, `hover` and `scroll` accept `speed: "normal" | "fast" | "instant"`.
 The default comes from the extension options.
 
+## Glama listing
+
+Ghosthand is listed on [Glama](https://glama.ai/mcp/servers/0xweird0/ghosthand). There you can:
+
+- browse the server's tools and check its quality score
+- test the server online with the [MCP Inspector](https://glama.ai/mcp/inspector)
+
+The online test starts the bridge only. The tools need the browser extension, so they
+do their real work after you install it as described above.
+
+[![Ghosthand MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/0xweird0/ghosthand/badges/card.svg)](https://glama.ai/mcp/servers/0xweird0/ghosthand)
+
 ## How it works
 
 ```
