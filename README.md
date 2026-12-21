@@ -99,7 +99,17 @@ claude mcp add ghosthand -- node /path/to/ghosthand/bridge/server.mjs
 <details>
 <summary><b>OpenCode</b></summary>
 
-Add to `~/.config/opencode/opencode.json`:
+OpenCode adds MCP servers with a command too, like Claude Code:
+
+```sh
+opencode mcp add --global ghosthand -- node /path/to/ghosthand/bridge/server.mjs
+```
+
+`--global` makes it available in every project; leave it out to add it to the current
+project only. Check it with `opencode mcp list`.
+
+Older OpenCode versions without `opencode mcp add`, or if you want longer startup
+timeouts, can add it to `~/.config/opencode/opencode.json` instead:
 
 ```json
 {
