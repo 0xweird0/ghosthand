@@ -10,6 +10,10 @@
  *
  *   node test/e2e.mjs                       # test ./extension + ./bridge
  *   node test/e2e.mjs --ext=DIR --bridge=FILE --port=8799 --json
+ *   node test/e2e.mjs --browser=firefox     # same checks on headless Firefox (WebDriver BiDi)
+ *
+ * The Chrome run also starts a headless Firefox next to it and checks that one
+ * bridge drives both (skip with --no-firefox).
  */
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -29,6 +33,12 @@ const BRIDGE = resolve(opt.bridge || join(ROOT, 'bridge/server.mjs'));
 const PORT = Number(opt.port || 8799);
 const EXT_ID = 'hpkbdojanpoobdodgdkpgpingnomjjii';
 const CHROME = opt.chrome || ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(existsSync);
+const FIREFOX = opt.browser === 'firefox';
+const FIREFOX_BIN = opt.firefox || ['/usr/bin/firefox', '/usr/bin/firefox-esr'].find(existsSync);
+// What status says once the browser is ready to drive.
+const CONNECTED = FIREFOX ? /firefox: connected \(Firefox/ : /chrome: extension connected/;
+// Chrome run: a second, headless Firefox for the two-browser checks.
+const MIXED = !FIREFOX && !opt['no-firefox'] && !!FIREFOX_BIN;
 // Throwaway HOME so the bridge gets its own config/token and never touches yours.
 const HOME_DIR = mkdtempSync(join(tmpdir(), 'gc-home-'));
 let TOKEN = '';
@@ -155,7 +165,8 @@ function startFixture() {
 
 // ───────────────────────────────────────────────────────────── MCP client ──
 function mcp(bridgePath, label) {
-  const proc = spawn(process.execPath, [bridgePath, `--port=${PORT}`], {
+  const extra = FIREFOX ? ['--browser=firefox', `--firefox-port=${PORT + 1}`] : [`--firefox-port=${PORT + 2}`];
+  const proc = spawn(process.execPath, [bridgePath, `--port=${PORT}`, ...extra], {
     stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, HOME: HOME_DIR }
   });
   const logs = [];
@@ -192,7 +203,7 @@ function check(name, ok, detail = '') {
   if (!ok) failures++;
   if (!opt.json) console.log(`${ok ? '✓' : '✗'} ${name}${detail ? `  — ${detail}` : ''}`);
 }
-const tabIdOf = (s) => Number(/opened tab (\d+)/.exec(s)[1]);
+const tabIdOf = (s) => { const id = /opened tab (f?\d+)/.exec(s)[1]; return /^\d+$/.test(id) ? Number(id) : id; };
 const isTrustedKey = (r) => !r.isError && /^pressed /.test(r.text) && !/synthetic/.test(r.text);
 const refOf = (snap, re) => {
   const line = snap.split('\n').find((l) => re.test(l));
@@ -211,17 +222,29 @@ await a.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, cli
 await sleep(400);
 TOKEN = JSON.parse(readFileSync(join(HOME_DIR, '.config/ghosthand/config.json'), 'utf8')).token;
 
-const chrome = spawn(CHROME, [
-  '--headless=new', `--user-data-dir=${profile}`,
-  `--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`,
-  '--no-first-run', '--no-default-browser-check', '--window-size=1366,900',
-  `--remote-debugging-port=${PORT + 1}`, 'about:blank'
-], { stdio: 'ignore' });
+const chrome = FIREFOX
+  ? spawn(FIREFOX_BIN, [
+      '--headless', '--profile', profile, '--no-remote', '--window-size=1366,900',
+      `--remote-debugging-port=${PORT + 1}`, 'about:blank'
+    ], { stdio: 'ignore' })
+  : spawn(CHROME, [
+      '--headless=new', `--user-data-dir=${profile}`,
+      `--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`,
+      '--no-first-run', '--no-default-browser-check', '--window-size=1366,900',
+      `--remote-debugging-port=${PORT + 1}`, 'about:blank'
+    ], { stdio: 'ignore' });
+
+const ffProfile = MIXED ? mkdtempSync(join(tmpdir(), 'gc-e2e-ff-')) : null;
+const firefox = MIXED
+  ? spawn(FIREFOX_BIN, ['--headless', '--profile', ffProfile, '--no-remote', '--window-size=1366,900',
+      `--remote-debugging-port=${PORT + 2}`, 'about:blank'], { stdio: 'ignore' })
+  : null;
 
 // If the run is interrupted, don't leave the headless browser holding the test ports.
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.once(sig, () => {
     chrome.kill('SIGTERM');
+    if (firefox) { firefox.kill('SIGTERM'); rmSync(ffProfile, { recursive: true, force: true }); }
     rmSync(profile, { recursive: true, force: true });
     rmSync(HOME_DIR, { recursive: true, force: true });
     process.exit(130);
@@ -231,7 +254,7 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 // Chromium won't open chrome-extension:// URLs from the command line, so open
 // the pairing deep link through the DevTools HTTP endpoint.
 const pairUrl = `chrome-extension://${EXT_ID}/options.html?token=${TOKEN}&url=ws://127.0.0.1:${PORT}&speed=${opt.speed || 'normal'}`;
-for (let i = 0; i < 40; i++) {
+for (let i = 0; i < 40 && !FIREFOX; i++) {
   try {
     const r = await fetch(`http://127.0.0.1:${PORT + 1}/json/new?${encodeURIComponent(pairUrl)}`, { method: 'PUT' });
     if (r.ok) break;
@@ -245,15 +268,15 @@ try {
   let connected = false;
   for (let i = 0; i < 60 && !connected; i++) {
     const s = await a.call('status');
-    connected = /extension: connected/.test(s.text);
+    connected = CONNECTED.test(s.text);
     if (!connected) await sleep(250);
   }
-  check('extension pairs with bridge', connected);
+  check(FIREFOX ? 'bridge connects to Firefox' : 'extension pairs with bridge', connected);
   if (!connected) throw new Error('extension never connected:\n' + a.logs.join(''));
 
   // open fixture
   const nt = await a.call('tabs', { action: 'new', url: `${BASE}/` });
-  check('tabs.new loads fixture', /^opened tab \d+/.test(nt.text), `${nt.ms.toFixed(0)}ms`);
+  check('tabs.new loads fixture', /^opened tab f?\d+/.test(nt.text), `${nt.ms.toFixed(0)}ms`);
   bench.tabsNewMs = nt.ms;
 
   // snapshots
@@ -308,6 +331,15 @@ try {
   check('trusted click', !cl.isError && /true/.test(trusted.text), `${cl.ms.toFixed(0)}ms`);
   const sub = await a.call('wait_for', { text: 'Submitted: hello', timeoutMs: 3000 });
   check('form submitted via click', !sub.isError);
+
+  // typing speed by length (Chrome inserts text in one go; Firefox sends keys)
+  for (const n of [20, 200, 2000]) {
+    const text = 'abcdefghij'.repeat(n / 10);
+    const t = await a.call('type', { ref: q, text, speed: 'instant' });
+    const len = await a.call('eval', { expression: 'document.getElementById("q").value.length' });
+    bench[`type${n}Ms`] = t.ms;
+    check(`type ${n} chars`, !t.isError && Number(len.text) === n, `${t.ms.toFixed(0)}ms, field has ${len.text}`);
+  }
 
   for (const speed of ['fast', 'instant']) {
     const c = await a.call('click', { ref: refOf(full.text, /button "Add 3"/), speed });
@@ -404,7 +436,7 @@ try {
   check('trusted click inside shadow-DOM iframe', !sfc.isError && await logHas('FRAME-shadow'), sfc.isError ? sfc.text : '');
   // Only the shadow-DOM iframe needs the postMessage fallback; normal iframes post nothing the page can see.
   const leaks = await pageValue('(document.getElementById("log").textContent.match(/OBJECT-MESSAGE/g) || []).length');
-  check('page sees no Ghosthand messages for normal iframes', leaks <= 1, `${leaks} internal message(s) seen by the page (1 expected, from the shadow-DOM iframe)`);
+  check('page sees no Ghosthand messages for normal iframes', leaks <= (FIREFOX ? 0 : 1), `${leaks} internal message(s) seen by the page (1 expected, from the shadow-DOM iframe)`);
 
   const sc = await a.call('click', { ref: refOf(fs.text, /button "Shadow button"/), speed: 'fast' });
   check('click in open shadow DOM', !sc.isError && await logHas('SHADOW'));
@@ -463,7 +495,7 @@ try {
   const cr = await a.call('click', { ref: refOf(fs.text, /button "Half covered"/), speed: 'instant' });
   check('ref click result names the element', /^clicked \[\d+\] button "Half covered" <button>/.test(cr.text), cr.text);
   const st = await a.call('status');
-  check('status shows both versions, no mismatch', /bridge: v\d+\.\d+\.\d+/.test(st.text) && /extension: connected \(v/.test(st.text) && !/WARNING/.test(st.text),
+  check('status shows both versions, no mismatch', /bridge: v\d+\.\d+\.\d+/.test(st.text) && (FIREFOX ? CONNECTED : /chrome: extension connected \(v/).test(st.text) && !/WARNING/.test(st.text),
     st.text.split('\n').slice(0, 2).join(' | '));
 
   const nv = await a.call('click', { ref: refOf(fs.text, /link "Go landing"/), trusted: false, speed: 'fast' });
@@ -471,12 +503,37 @@ try {
   const where = await pageValue('location.pathname');
   check('synthetic click that navigates reports success', !nv.isError && where === '/landing', `${nv.text} → ${where}`);
 
+  // one bridge, two browsers: Firefox tabs are "f<n>", a tabId picks the browser
+  if (MIXED) {
+    let both = '';
+    for (let i = 0; i < 40 && !/firefox: connected/.test(both); i++) { both = (await a.call('status')).text; if (!/firefox: connected/.test(both)) await sleep(250); }
+    check('status shows Chrome and Firefox connected', /chrome: extension connected/.test(both) && /firefox: connected/.test(both),
+      both.split('\n').slice(1, 3).join(' | '));
+    const ffNew = await a.call('tabs', { action: 'new', url: `${BASE}/`, browser: 'firefox' });
+    const ffTab = /opened tab (f\d+)/.exec(ffNew.text)?.[1];
+    check('tabs new browser=firefox gives an f-id', !!ffTab, ffNew.text);
+    const both2 = await a.call('tabs', { action: 'list' });
+    check('tabs list shows both browsers', /^chrome:/m.test(both2.text) && /^firefox:/m.test(both2.text) && both2.text.includes(`[${ffTab}]`));
+    const ffSnap = await a.call('snapshot', { mode: 'interactive' });
+    check('calls without a tab follow the Firefox tab', /textbox "Search"/.test(ffSnap.text) && /^Ghosthand fixture|Fixture/.test(ffSnap.text), ffSnap.text.split('\n')[0]);
+    await a.call('type', { ref: refOf(ffSnap.text, /textbox "Search"/), text: 'mixed', speed: 'instant' });
+    await a.call('click', { ref: refOf(ffSnap.text, /button "Go"/), speed: 'instant' });
+    check('trusted type + click in the Firefox tab', !(await a.call('wait_for', { text: 'Submitted: mixed', timeoutMs: 3000 })).isError);
+    const chromeWhere = await a.call('eval', { expression: 'location.pathname', tabId: fixtureTab });
+    const ffWhere = await a.call('eval', { expression: 'document.getElementById("out").textContent' });
+    check('a Chrome tabId goes to Chrome in between', /landing/.test(chromeWhere.text) && /Submitted: mixed/.test(ffWhere.text), `${chromeWhere.text} / ${ffWhere.text}`);
+    const badTab = await a.call('snapshot', { tabId: 'f999' });
+    check('unknown Firefox tab errors', badTab.isError && /f999/.test(badTab.text), badTab.text);
+    await a.call('tabs', { action: 'close', tabId: ffTab });
+    await a.call('tabs', { action: 'activate', tabId: fixtureTab }); // back to Chrome for the rest
+  }
+
   // second bridge on the same port (another agent session)
   b = mcp(BRIDGE, 'B');
   await b.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e-b', version: '1' } });
   await sleep(800);
   const bs = await b.call('status');
-  check('second bridge runs as peer', /\(peer\)/.test(bs.text) && /extension: connected/.test(bs.text), bs.text.split('\n')[0]);
+  check('second bridge runs as peer', /\(peer\)/.test(bs.text) && CONNECTED.test(bs.text), bs.text.split('\n')[0]);
   const bsnap = await b.call('snapshot');
   check('peer can drive the browser', /Landed/.test(bsnap.text));
 
@@ -500,9 +557,11 @@ try {
   a.kill();
   b && b.kill();
   chrome.kill('SIGTERM');
+  if (firefox) firefox.kill('SIGTERM');
   fixture.close();
   await sleep(300);
   rmSync(profile, { recursive: true, force: true });
+  if (ffProfile) rmSync(ffProfile, { recursive: true, force: true });
   rmSync(HOME_DIR, { recursive: true, force: true });
 }
 

@@ -9,9 +9,14 @@ extension/          MV3 extension
   manifest.json
   background.js     service worker: WebSocket client, tab/frame routing, CDP input
   content/agent.js  DOM snapshot with refs, shadow-DOM cursor, action executor
+                    (also injected into Firefox by the Firefox backend)
   popup.html/js     toolbar popup: status, Settings, GitHub
   options.html/js   bridge URL + token, cursor speed, live status
-bridge/server.mjs   WebSocket server <-> MCP server over stdio (only dependency: ws)
+bridge/server.mjs   MCP server over stdio, tool table, primary/peer relay (only dependency: ws)
+bridge/backends/
+  chrome.mjs        the extension's WebSocket connection
+  firefox.mjs       drives Firefox over WebDriver BiDi (--browser=firefox)
+tools/firefox.sh    starts Firefox with remote control on
 test/e2e.mjs        end-to-end tests
 tools/gen-icons.py  icon renderer
 tools/demo/         README demo recorders (record-site.mjs, record-chess.mjs) and compose.py
@@ -30,6 +35,11 @@ loaded and a bridge on port 8799, pairs them, and drives every tool over MCP
 (snapshot modes, trusted click/type/keys, redirects, wait_for, screenshots,
 peer bridges). Prints timings and snapshot sizes. Doesn't touch your real
 browser or the bridge on 8765. `--ext=DIR --bridge=FILE` benchmarks another copy.
+
+`node test/e2e.mjs --browser=firefox` runs the same checks against a throwaway
+headless Firefox profile through the Firefox backend. The Chrome run also starts a
+headless Firefox and checks that one bridge drives both (`--no-firefox` skips that).
+Both runs must pass before a release.
 
 ## README demos
 

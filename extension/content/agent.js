@@ -62,9 +62,19 @@
   // ──────────────────────────────────────────────────────── shadow DOM ──
   // Content scripts may open closed roots too (chrome.dom). Only custom
   // elements are asked, since that is where closed roots live in practice.
-  const openOrClosed = typeof chrome !== 'undefined' && chrome.dom && chrome.dom.openOrClosedShadowRoot
+  // ──────────────────────────────────────────────────────────── host ──
+  // In Chrome this runs as the extension's content script and takes commands
+  // over runtime messaging. In Firefox the bridge injects it into a private
+  // WebDriver BiDi sandbox and calls globalThis.__ghosthandHandle directly.
+  const IN_EXTENSION = typeof chrome !== 'undefined' && !!(chrome.runtime && chrome.runtime.onMessage);
+
+  // Closed shadow roots: Chrome's chrome.dom opens them for content scripts.
+  // In Firefox the bridge finds them through WebDriver BiDi, which can see
+  // them, and hands each one in (see __ghosthandAddRoots below).
+  const closedRoots = new WeakMap(); // host -> closed ShadowRoot (Firefox)
+  const openOrClosed = IN_EXTENSION && chrome.dom && chrome.dom.openOrClosedShadowRoot
     ? (el) => { try { return chrome.dom.openOrClosedShadowRoot(el); } catch (_) { return null; } }
-    : () => null;
+    : (el) => closedRoots.get(el) || null;
 
   function shadowOf(el) {
     return el.shadowRoot || (el.localName.includes('-') ? openOrClosed(el) : null);
@@ -443,6 +453,10 @@
   // ───────────────────────────────────────────────────────────── cursor ──
   function ensureCursor() {
     if (S.host && S.host.isConnected) return S.host;
+    // A cursor left by an earlier copy of this script (extension reloaded,
+    // new Firefox session) would otherwise stay frozen on the page.
+    const stale = document.getElementById('__ghosthand_host');
+    if (stale) stale.remove();
 
     const host = document.createElement('div');
     host.id = '__ghosthand_host';
@@ -506,9 +520,12 @@
     S.$box = root.querySelector('.box');
     S.$tag = root.querySelector('.tag');
 
-    // SPA re-renders can nuke our host; put it back.
+    // SPA re-renders can nuke our host; put it back, unless a newer copy of
+    // this script removed it and put its own in place.
     new MutationObserver(() => {
-      if (S.host && !S.host.isConnected) document.documentElement.appendChild(S.host);
+      if (S.host && !S.host.isConnected && !document.getElementById('__ghosthand_host')) {
+        document.documentElement.appendChild(S.host);
+      }
     }).observe(document.documentElement, { childList: true });
 
     place(S.pos.x, S.pos.y);
@@ -708,7 +725,7 @@
     throw new Error(`ref ${ref} is not a file input, and no single file input belongs to it`);
   }
 
-  addEventListener('message', (e) => {
+  if (IN_EXTENSION) addEventListener('message', (e) => {
     const d = e.data;
     if (!d || typeof d.__gcWhoami !== 'number' || typeof d.nonce !== 'string' || !e.source) return;
     const el = frameElements().find((f) => f.contentWindow === e.source);
@@ -1107,6 +1124,42 @@
         return frameOffset(a.frameId);
       case 'frameIdsFor':
         return frameIdsFor(a.refs || []);
+      // Firefox: the bridge maps each iframe's window to its BiDi context and
+      // hands back one frame number per iframe, in frameElements() order.
+      case 'frameWindows':
+        return frameElements().map((f) => f.contentWindow);
+      // Firefox: insert text into the focused field the way Chrome's
+      // Input.insertText does (trusted input events, no key presses), in one
+      // step instead of a key event per character.
+      case 'insertText': {
+        const el = deepActiveElement();
+        if (!el || el === document.body || el === document.documentElement) return { inserted: false };
+        if (el.isContentEditable) {
+          const sel = getSelection();
+          if (!sel.rangeCount || !el.contains(sel.getRangeAt(0).startContainer)) {
+            const r = document.createRange();
+            r.selectNodeContents(el);
+            r.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(r);
+          }
+        }
+        const read = () => ('value' in el ? el.value : el.textContent);
+        const before = read();
+        return { inserted: document.execCommand('insertText', false, a.text) && read() !== before };
+      }
+      // The linked child frame under a point, and the point in its viewport.
+      case 'frameAt': {
+        const el = deepElementFromPoint(a.x, a.y);
+        const id = el && /^i?frame$/.test(el.localName) ? S.frameIds.get(el) : undefined;
+        if (id == null) return null;
+        const o = frameOffset(id);
+        return { frameId: id, x: a.x - o.x, y: a.y - o.y };
+      }
+      case 'linkFrameOrder': {
+        frameElements().forEach((f, i) => { if (a.ids[i] > 0) S.frameIds.set(f, a.ids[i]); });
+        return frameIdsFor(a.refs || []);
+      }
       case 'linkFrames': {
         // byIndex: { index in window.frames -> frameId }
         const els = frameElements();
@@ -1162,15 +1215,47 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (!msg || msg.__gc !== true) return;
-    // The SW knows which frame it addressed; take it from every message so
-    // refs are globally unique from the very first snapshot.
+  // The controller knows which frame it addressed; take it from every
+  // message so refs are globally unique from the very first snapshot.
+  function run(msg) {
     if (typeof msg.frameId === 'number') S.frameId = msg.frameId;
     if (msg.speed) S.speed = msg.speed;
-    handle(msg)
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((err) => sendResponse({ ok: false, error: String((err && err.message) || err) }));
-    return true;
-  });
+    return handle(msg).then(
+      (result) => ({ ok: true, result }),
+      (err) => ({ ok: false, error: String((err && err.message) || err) }));
+  }
+
+  if (IN_EXTENSION) {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || msg.__gc !== true) return;
+      run(msg).then(sendResponse);
+      return true;
+    });
+  } else {
+    // Custom elements not offered to the bridge yet: it checks each one for a
+    // closed shadow root (BiDi can see them, page code can't) and hands the
+    // roots in. Commands that walk shadow DOM (msg.reveal) first return any
+    // new hosts instead of running; the bridge reveals them and asks again.
+    const offered = new WeakSet();
+    const newHosts = () => {
+      const out = [];
+      const visit = (root) => {
+        for (const el of root.querySelectorAll('*')) {
+          if (!el.localName.includes('-')) continue;
+          const sr = shadowOf(el);
+          if (sr) visit(sr);
+          else if (!offered.has(el)) { offered.add(el); out.push(el); }
+        }
+      };
+      visit(document);
+      return out;
+    };
+    globalThis.__ghosthandHandle = (msg) => {
+      const hosts = msg.reveal ? newHosts() : [];
+      return hosts.length ? Promise.resolve({ hosts }) : run(msg);
+    };
+    globalThis.__ghosthandAddRoots = (pairs) => { for (const [host, root] of pairs) closedRoots.set(host, root); };
+    // For uploads: the element markFileInput tagged, as a BiDi node reference.
+    globalThis.__ghosthandTagged = (nonce) => deepQueryAll(`[data-gh-upload="${nonce}"]`)[0] || null;
+  }
 })();

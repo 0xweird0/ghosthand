@@ -3,8 +3,10 @@
  * Ghosthand bridge.
  *
  * Two sides:
- *   • WebSocket server (127.0.0.1) — the browser extension connects here.
  *   • MCP server over stdio — the agent (Claude Code, OpenCode, …) connects here.
+ *   • The browsers: the Chrome extension, which connects to this bridge's
+ *     WebSocket server (127.0.0.1), and Firefox over WebDriver BiDi when it
+ *     runs with remote control on. Both at once; see backends/.
  *
  * Zero runtime deps except `ws`. All logging goes to stderr; stdout carries
  * only JSON-RPC, because that is the MCP transport.
@@ -27,7 +29,10 @@ const SHOT_DIR = join(tmpdir(), 'ghosthand', 'shots');
 const VERSION = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version;
 
 const argv = process.argv.slice(2);
-const argPort = Number((argv.find((a) => a.startsWith('--port=')) || '').split('=')[1]) || null;
+const argValue = (name) => (argv.find((a) => a.startsWith(`--${name}=`)) || '').split('=')[1];
+const argPort = Number(argValue('port')) || null;
+const argBrowser = argValue('browser') || null;
+const argFirefoxPort = Number(argValue('firefox-port')) || null;
 const printToken = argv.includes('--print-token');
 
 function loadConfig() {
@@ -48,7 +53,6 @@ function loadConfig() {
 }
 
 const config = loadConfig();
-if (argPort) config.port = argPort;
 const TOKEN = config.token;
 
 const log = (...a) => process.stderr.write('[bridge] ' + a.join(' ') + '\n');
@@ -58,26 +62,80 @@ if (printToken) {
   process.exit(0);
 }
 
+// ─────────────────────────────────────────────────────────── browsers ──
+// The bridge drives Chrome (through the extension, which connects to us) and
+// Firefox (over WebDriver BiDi, when it runs with remote control on) at the
+// same time. Firefox tab ids carry an "f" prefix ("f3") so the two can't
+// clash; a tabId picks its browser. Without one, a session uses the browser
+// it used last, starting with the default (--browser= or "browser" in
+// config.json), or whichever one is connected if that one isn't.
+const DEFAULT_BROWSER = argBrowser || config.browser || 'chrome';
+if (!['chrome', 'firefox'].includes(DEFAULT_BROWSER)) { log(`unknown browser "${DEFAULT_BROWSER}" — use chrome or firefox`); process.exit(2); }
+const PORT = argPort || config.port;
+const FIREFOX_PORT = argFirefoxPort || config.firefoxPort || 9222;
+
+const backends = {
+  chrome: (await import('./backends/chrome.mjs')).createChromeBackend({ log, version: VERSION, port: PORT }),
+  firefox: (await import('./backends/firefox.mjs')).createFirefoxBackend({
+    log, version: VERSION, port: FIREFOX_PORT, speed: config.speed || 'normal'
+  })
+};
+const BROWSERS = Object.keys(backends);
+const otherBrowser = (b) => (b === 'chrome' ? 'firefox' : 'chrome');
+const isFirefoxTab = (t) => /^f\d+$/i.test(String(t));
+
+// Firefox results name tabs without the prefix; add it.
+function prefixTabs(r) {
+  const fix = (o) => (o && typeof o === 'object' && o.tabId != null ? { ...o, tabId: `f${o.tabId}` } : o);
+  if (Array.isArray(r)) return r.map(fix);
+  const out = fix(r);
+  if (out && out.closed != null) out.closed = `f${out.closed}`;
+  return out;
+}
+
+// Primary only: run a command in the right browser. Returns the browser
+// used too, so the session can remember it.
+async function dispatch(cmd, args = {}, timeoutMs, prefer) {
+  const { browser: named, ...rest } = args;
+  let browser;
+  if (rest.tabId != null && rest.tabId !== '') {
+    browser = isFirefoxTab(rest.tabId) ? 'firefox' : 'chrome';
+    rest.tabId = Number(browser === 'firefox' ? String(rest.tabId).slice(1) : rest.tabId);
+    if (!Number.isFinite(rest.tabId)) throw new Error(`bad tabId "${args.tabId}" — use a number (Chrome) or f<number> (Firefox)`);
+  } else if (named) {
+    if (!backends[named]) throw new Error(`unknown browser "${named}" — use chrome or firefox`);
+    browser = named;
+  } else {
+    const want = backends[prefer] ? prefer : DEFAULT_BROWSER;
+    const live = (b) => backends[b].status().connected;
+    browser = live(want) || !live(otherBrowser(want)) ? want : otherBrowser(want);
+    if (!live(browser)) {
+      throw new Error('no browser connected — load the Ghosthand extension in Chrome, or start Firefox with tools/firefox.sh');
+    }
+  }
+  const result = await backends[browser].request(cmd, rest, timeoutMs);
+  return { browser, result: browser === 'firefox' ? prefixTabs(result) : result };
+}
+
+function browsersStatus() {
+  return Object.fromEntries(BROWSERS.map((b) => [b, backends[b].status()]));
+}
+
 // ─────────────────────────────────────────────────────────── transport ──
 //
-// The first bridge process owns the port ("primary") and talks to the
-// extension. Any later process — a second agent session, a test runner —
-// finds the port busy and becomes a "peer": it connects to the primary as a
-// client and the primary relays its commands to the extension. If the primary
-// exits, peers race to take the port over.
+// The first bridge process owns the port ("primary") and runs the browsers.
+// Any later process — a second agent session, a test runner — finds the
+// port busy and becomes a "peer": it connects to the primary as a client and
+// the primary runs its commands. If the primary exits, peers race to take
+// the port over.
 
 let mode = 'starting';      // primary | peer | starting
 let wss = null;
-let client = null;          // primary: the authenticated extension socket
-let clientInfo = {};
 let upstream = null;        // peer: socket to the primary
 let upstreamReady = false;
 let seq = 0;
-const pending = new Map();  // id -> { resolve, reject, timer, cmd }
+const pending = new Map();  // peer: id -> { resolve, reject, timer }
 const peers = new Set();
-const relayed = new Map();  // extension-side id -> { peer, id }
-const DUP_WINDOW_MS = 10000;
-let dupRejects = 0;
 
 function safeEqual(a, b) {
   const ba = Buffer.from(String(a));
@@ -86,23 +144,8 @@ function safeEqual(a, b) {
   return timingSafeEqual(ba, bb);
 }
 
-function settle(msg) {
-  const p = pending.get(msg.id);
-  if (!p) return;
-  clearTimeout(p.timer);
-  pending.delete(msg.id);
-  if (msg.ok) p.resolve(msg.result);
-  else p.reject(new Error(msg.error || 'extension error'));
-}
-
 function rejectAll(reason) {
   for (const [id, p] of pending) { clearTimeout(p.timer); p.reject(new Error(reason)); pending.delete(id); }
-}
-
-function extensionStatus() {
-  return client
-    ? { connected: true, agent: clientInfo.agent, version: clientInfo.version, since: clientInfo.since }
-    : { connected: false };
 }
 
 function onSocket(ws, req) {
@@ -113,13 +156,12 @@ function onSocket(ws, req) {
     return;
   }
 
-  let role = null; // 'extension' | 'peer'
-
+  let role = null; // 'peer' once authenticated; extension sockets belong to the Chrome backend
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
 
-    if (msg.type === 'hello') {
+    if (msg.type === 'hello' && !role) {
       if (!safeEqual(msg.token || '', TOKEN)) {
         log('rejected: bad token');
         ws.send(JSON.stringify({ type: 'denied', reason: 'bad token' }));
@@ -133,76 +175,26 @@ function onSocket(ws, req) {
         ws.send(JSON.stringify({ type: 'welcome', role: 'primary' }));
         return;
       }
-      // A second socket while the current one is healthy and fresh means the
-      // extension opened two (ghosthand <= 0.3.0 did on startup). Evicting
-      // either one makes them take turns forever, so refuse the newcomer.
-      // A stale/half-dead socket (older than DUP_WINDOW_MS) is still replaced,
-      // which is what an extension reload looks like.
-      if (client && client !== ws && client.readyState === WebSocket.OPEN &&
-          Date.now() - clientInfo.since < DUP_WINDOW_MS) {
-        dupRejects++;
-        if (dupRejects === 1 || dupRejects % 50 === 0) {
-          log(`refused duplicate extension socket (${dupRejects} so far) — update/restart the extension if this repeats`);
-        }
-        try { ws.send(JSON.stringify({ type: 'denied', reason: 'duplicate' })); } catch {}
-        setTimeout(() => { try { ws.close(4001, 'duplicate'); } catch {} }, 50);
-        return;
-      }
       role = 'extension';
-      if (client && client !== ws) { try { client.close(4000, 'replaced'); } catch {} }
-      client = ws;
-      clientInfo = { agent: msg.agent, version: msg.version, since: Date.now() };
-      dupRejects = 0;
-      log(`extension connected (${msg.agent} v${msg.version})`);
-      if (msg.version !== VERSION) log(`WARNING: extension v${msg.version} and bridge v${VERSION} differ — update the older one`);
-      ws.send(JSON.stringify({ type: 'welcome', bridge: `ws://127.0.0.1:${config.port}` }));
-      return;
+      return backends.chrome.accept(ws, msg);
     }
 
-    if (!role) return;
-    if (msg.type === 'ping' || msg.type === 'pong') return;
-
-    if (role === 'peer' && msg.type === 'command') {
-      const reply = (body) => { try { ws.send(JSON.stringify({ id: msg.id, ...body })); } catch {} };
-      if (msg.cmd === 'bridge.status') return reply({ ok: true, result: extensionStatus() });
-      if (!client || client.readyState !== WebSocket.OPEN) {
-        return reply({ ok: false, error: 'no browser connected — load the Ghosthand extension and check its options' });
-      }
-      const id = `r${++seq}`;
-      relayed.set(id, { peer: ws, id: msg.id });
-      client.send(JSON.stringify({ type: 'command', id, cmd: msg.cmd, args: msg.args }));
-      return;
-    }
-
-    if (role === 'extension' && msg.id != null) {
-      const r = relayed.get(msg.id);
-      if (r) {
-        relayed.delete(msg.id);
-        try { r.peer.send(JSON.stringify({ ...msg, id: r.id })); } catch {}
-        return;
-      }
-      settle(msg);
-    }
+    if (role !== 'peer' || msg.type !== 'command') return;
+    const reply = (body) => { try { ws.send(JSON.stringify({ id: msg.id, ...body })); } catch {} };
+    if (msg.cmd === 'bridge.status') return reply({ ok: true, result: browsersStatus() });
+    // Peers from before Firefox support send no `routed` and expect a bare
+    // Chrome result.
+    const run = msg.routed
+      ? dispatch(msg.cmd, msg.args, msg.timeoutMs || 120000, msg.prefer)
+      : backends.chrome.request(msg.cmd, msg.args, msg.timeoutMs || 120000);
+    run.then((result) => reply({ ok: true, result }), (e) => reply({ ok: false, error: String(e.message || e) }));
   });
 
   ws.on('close', () => {
-    if (role === 'peer') {
-      peers.delete(ws);
-      for (const [id, r] of relayed) if (r.peer === ws) relayed.delete(id);
-      log(`peer bridge detached (${peers.size} left)`);
-      return;
-    }
-    if (client === ws) {
-      client = null; clientInfo = {};
-      log('extension disconnected');
-      rejectAll('extension disconnected');
-      for (const [id, r] of relayed) {
-        try { r.peer.send(JSON.stringify({ id: r.id, ok: false, error: 'extension disconnected' })); } catch {}
-        relayed.delete(id);
-      }
-    }
+    if (role !== 'peer') return;
+    peers.delete(ws);
+    log(`peer bridge detached (${peers.size} left)`);
   });
-
   ws.on('error', () => {});
 }
 
@@ -210,19 +202,19 @@ function listenPrimary() {
   return new Promise((resolve) => {
     const http = createServer();
     http.once('error', (err) => {
-      if (err.code === 'EADDRINUSE') return resolve(false);
-      log(`listen error: ${err.message}`);
+      if (err.code !== 'EADDRINUSE') log(`listen error: ${err.message}`);
       resolve(false);
     });
-    http.listen(config.port, '127.0.0.1', () => {
+    http.listen(PORT, '127.0.0.1', () => {
       wss = new WebSocketServer({ server: http });
       wss.on('connection', onSocket);
       wss.on('error', (e) => log(`ws error: ${e.message}`));
       http.on('error', (e) => log(`http error: ${e.message}`));
       mode = 'primary';
-      log(`primary: listening on ws://127.0.0.1:${config.port}`);
+      log(`primary: listening on ws://127.0.0.1:${PORT}; Firefox on 127.0.0.1:${FIREFOX_PORT} when it runs with remote control`);
       log(`token: ${TOKEN}`);
       log(`config: ${CONFIG_PATH}`);
+      backends.firefox.start();
       resolve(true);
     });
   });
@@ -230,7 +222,7 @@ function listenPrimary() {
 
 function connectPeer() {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${config.port}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
     let opened = false;
     ws.on('open', () => {
       opened = true;
@@ -247,11 +239,16 @@ function connectPeer() {
           return;
         }
         upstream = ws; upstreamReady = true; mode = 'peer';
-        log(`peer: port ${config.port} is owned by another bridge — relaying through it`);
+        log(`peer: port ${PORT} is owned by another bridge — relaying through it`);
         return resolve(true);
       }
       if (msg.type === 'denied') { log('peer: primary rejected our token'); try { ws.close(); } catch {} return; }
-      if (msg.id != null) settle(msg);
+      const p = msg.id != null && pending.get(msg.id);
+      if (!p) return;
+      clearTimeout(p.timer);
+      pending.delete(msg.id);
+      if (msg.ok) p.resolve(msg.result);
+      else p.reject(new Error(msg.error || 'extension error'));
     });
     ws.on('close', () => {
       if (upstream === ws) {
@@ -274,34 +271,33 @@ async function start() {
   }
 }
 
-function request(cmd, args = {}, timeoutMs = 30000) {
-  let sock;
-  if (mode === 'primary') {
-    sock = client;
-    if (!sock || sock.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('no browser connected — load the Ghosthand extension and check its options'));
-    }
-  } else if (mode === 'peer') {
-    sock = upstream;
-    if (!sock || !upstreamReady) return Promise.reject(new Error('primary bridge unavailable — retrying'));
-  } else {
-    return Promise.reject(new Error('bridge still starting'));
-  }
+// The browser this session used last: where calls without a tab go.
+let lastBrowser = DEFAULT_BROWSER;
+
+function relay(cmd, args, timeoutMs, extra = {}) {
+  if (mode !== 'peer') return Promise.reject(new Error('bridge still starting'));
+  if (!upstream || !upstreamReady) return Promise.reject(new Error('primary bridge unavailable — retrying'));
   const id = ++seq;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`timeout (${timeoutMs}ms) on ${cmd}`));
-    }, timeoutMs);
-    pending.set(id, { resolve, reject, timer, cmd });
-    sock.send(JSON.stringify({ type: 'command', id, cmd, args }));
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout (${timeoutMs}ms) on ${cmd}`)); }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    upstream.send(JSON.stringify({ type: 'command', id, cmd, args, timeoutMs, ...extra }));
   });
 }
 
+async function request(cmd, args = {}, timeoutMs = 30000) {
+  const r = mode === 'primary'
+    ? await dispatch(cmd, args, timeoutMs, lastBrowser)
+    : await relay(cmd, args, timeoutMs, { routed: true, prefer: lastBrowser });
+  lastBrowser = r.browser;
+  return r.result;
+}
+
+// { chrome: {connected, version…}, firefox: {connected, browserVersion…} }
 async function bridgeStatus() {
-  if (mode === 'primary') return extensionStatus();
-  if (mode === 'peer') return request('bridge.status', {}, 5000);
-  return { connected: false };
+  if (mode === 'primary') return browsersStatus();
+  if (mode === 'peer') return relay('bridge.status', {}, 5000);
+  return {};
 }
 
 // ─────────────────────────────────────────────────────────────── helpers ──
@@ -338,9 +334,13 @@ const fail = (s) => ({ content: [{ type: 'text', text: s }], isError: true });
 let currentTabId = null;
 
 // ───────────────────────────────────────────────────────────────── tools ──
-const TAB = { type: 'number', description: 'Defaults to the tab this session last opened, else the active tab' };
+const TAB = {
+  type: ['number', 'string'],
+  description: 'Tab id from tabs: a number for Chrome, "f3" for Firefox. Defaults to the tab this session last opened, else the active tab'
+};
+const BROWSER_ARG = { type: 'string', enum: ['chrome', 'firefox'], description: 'For action=new: which browser. Defaults to the one used last' };
 const REF = { type: 'string', description: 'Ref from snapshot, e.g. "14", or "123:4" inside a frame' };
-const SPEED = { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' };
+const SPEED = { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting (Firefox: "speed" in config.json)' };
 const POINT = { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 };
 const tool = (name, description, properties = {}, required = []) => ({
   name, description,
@@ -348,12 +348,15 @@ const tool = (name, description, properties = {}, required = []) => ({
 });
 
 const TOOLS = [
-  tool('status', 'Bridge + extension connection status and versions. Call this first if something feels broken.'),
-  tool('tabs', 'List open tabs, or open/activate/close one.', {
-    action: { type: 'string', enum: ['list', 'new', 'activate', 'close'], default: 'list' },
-    url: { type: 'string', description: 'For action=new' },
-    tabId: { type: 'number', description: 'For action=activate|close' }
-  }),
+  tool('status', 'Which browsers are connected (Chrome, Firefox), versions, and the current tab. Call this first if something feels broken.'),
+  tool('tabs',
+    'List open tabs in every connected browser, or open/activate/close one. Chrome tab ids are numbers, ' +
+    'Firefox ones look like "f3"; pass them as tabId to any tool to work in that tab and browser.', {
+      action: { type: 'string', enum: ['list', 'new', 'activate', 'close'], default: 'list' },
+      url: { type: 'string', description: 'For action=new' },
+      browser: BROWSER_ARG,
+      tabId: { ...TAB, description: 'For action=activate|close' }
+    }),
   tool('navigate', 'Navigate a tab to a URL and wait for load.', { url: { type: 'string' }, tabId: TAB }, ['url']),
   tool('snapshot',
     'Read the page as a compact text tree of ref-addressable nodes: `[ref] role "name" state`. ' +
@@ -369,10 +372,10 @@ const TOOLS = [
       tabId: TAB
     }),
   tool('click',
-    'Move the cursor to an element and click it with real, trusted CDP input (trusted=false: synthetic DOM events). ' +
+    'Move the cursor to an element and click it with real, trusted input (trusted=false: synthetic DOM events). ' +
     'If something covers the target (cookie banner, modal), it errors and names the covering element\'s ref. ' +
     'For targets without a ref (canvas, boards, maps) pass viewport x and y; the result names the element hit. ' +
-    'A background tab is brought to the front first: Chrome holds back trusted mouse input for hidden tabs.', {
+    'A background tab is brought to the front first: browsers hold back trusted mouse input for hidden tabs.', {
       ref: REF,
       x: { type: 'number', description: 'Viewport x in CSS pixels, when there is no ref' },
       y: { type: 'number', description: 'Viewport y in CSS pixels, when there is no ref' },
@@ -390,7 +393,7 @@ const TOOLS = [
       speed: SPEED, tabId: TAB
     }),
   tool('type',
-    'Focus a field and insert text through CDP (trusted), so React/Vue/canvas inputs all see it. ' +
+    'Focus a field and insert text as trusted input, so React/Vue/canvas inputs all see it. ' +
     'Omit ref to type into the focused element. submit=true presses Enter.', {
       ref: REF,
       text: { type: 'string' },
@@ -408,7 +411,7 @@ const TOOLS = [
       tabId: TAB
     }, ['files']),
   tool('key',
-    'Press a key or combo on the focused element with trusted CDP input: "Enter", "Escape", "Tab", ' +
+    'Press a key or combo on the focused element with trusted input: "Enter", "Escape", "Tab", ' +
     '"ArrowDown", "PageDown", "F5", "Control+a", "Shift+Tab", "Meta+Shift+z", a single character…',
     { keys: { type: 'string' }, tabId: TAB }, ['keys']),
   tool('hover', 'Move the cursor to an element and dispatch mouseover/mousemove (reveals menus, tooltips).',
@@ -425,8 +428,8 @@ const TOOLS = [
     tabId: TAB
   }),
   tool('eval',
-    "Evaluate a JS expression in the page's main world over CDP (page globals available; promises are awaited). " +
-    'Falls back to the extension isolated world if the debugger cannot attach. Returns JSON.',
+    "Evaluate a JS expression in the page's main world (page globals available; promises are awaited). " +
+    'In Chrome, falls back to the extension isolated world if the debugger cannot attach. Returns JSON.',
     { expression: { type: 'string' }, tabId: TAB }, ['expression']),
   tool('wait_for',
     'Wait until text appears (page text or a form field\'s value) or a selector matches and is visible. ' +
@@ -446,8 +449,9 @@ const isGoneTab = (e) => /no tab with id|tab .* (closed|not found)/i.test(String
 // Say so once per extension connection, on the first tool result.
 let versionWarnedFor = null;
 async function versionNote() {
-  const ext = await bridgeStatus().catch(() => null);
-  if (!ext || !ext.connected || !ext.version || ext.version === VERSION || versionWarnedFor === ext.version) return null;
+  const ext = (await bridgeStatus().catch(() => ({}))).chrome;
+  if (!ext || !ext.connected || !ext.version) return null;
+  if (ext.version === VERSION || versionWarnedFor === ext.version) return null;
   versionWarnedFor = ext.version;
   return `(note: bridge v${VERSION} and extension v${ext.version} differ — update the older one, ` +
     'then reload the extension or reconnect the MCP server)';
@@ -495,12 +499,15 @@ function resolveFiles(files) {
 async function runTool(name, args) {
   switch (name) {
     case 'status': {
-      const ext = await bridgeStatus().catch(() => ({ connected: false }));
-      const mismatch = ext.connected && ext.version && ext.version !== VERSION;
+      const st = await bridgeStatus().catch(() => ({}));
+      const ch = st.chrome || {}, ff = st.firefox || {};
+      const mismatch = ch.connected && ch.version && ch.version !== VERSION;
       return text([
-        `bridge: v${VERSION} on ws://127.0.0.1:${config.port} (${mode}${mode === 'primary' && peers.size ? `, ${peers.size} peer(s)` : ''})`,
-        `extension: ${ext.connected ? `connected (v${ext.version})` : 'NOT connected'}`,
+        `bridge: v${VERSION} on ws://127.0.0.1:${PORT} (${mode}${mode === 'primary' && peers.size ? `, ${peers.size} peer(s)` : ''})`,
+        `chrome: ${ch.connected ? `extension connected (v${ch.version})` : 'extension NOT connected'}`,
+        `firefox: ${ff.connected ? `connected (Firefox ${ff.browserVersion}, WebDriver BiDi on ${ff.endpoint})` : `not running — start it with tools/firefox.sh${ff.error && ff.error !== 'nothing listening' && ff.error !== 'not connected yet' ? ` (${ff.error})` : ''}`}`,
         ...(mismatch ? [`WARNING: versions differ — update the older one, then reload the extension or reconnect the MCP server`] : []),
+        `browser: default ${DEFAULT_BROWSER}, last used ${lastBrowser}`,
         `current tab: ${currentTabId ?? '(active tab)'}`,
         `config: ${CONFIG_PATH}`,
         `shots: ${SHOT_DIR}`
@@ -509,11 +516,18 @@ async function runTool(name, args) {
     case 'tabs': {
       const action = args.action || 'list';
       if (action === 'list') {
-        const list = await request('tabs.list', {});
-        return text(list.map((t) => `${t.active ? '*' : ' '} [${t.tabId}] ${t.title || '(untitled)'}\n     ${t.url}`).join('\n') || '(no tabs)');
+        // Every connected browser; headed by browser name when both are.
+        const st = await bridgeStatus().catch(() => ({}));
+        const live = ['chrome', 'firefox'].filter((b) => st[b] && st[b].connected);
+        if (!live.length) return fail('no browser connected — load the Ghosthand extension in Chrome, or start Firefox with tools/firefox.sh');
+        const lists = await Promise.all(live.map((b) => request('tabs.list', { browser: b })
+          .then((l) => ({ b, l }), (e) => ({ b, err: String(e.message || e) }))));
+        const fmt = (l) => l.map((t) => `${t.active ? '*' : ' '} [${t.tabId}] ${t.title || '(untitled)'}\n     ${t.url}`).join('\n') || '(no tabs)';
+        if (lists.length === 1) return lists[0].err ? fail(lists[0].err) : text(fmt(lists[0].l));
+        return text(lists.map(({ b, l, err }) => `${b}:\n${err ? `  (${err})` : fmt(l)}`).join('\n'));
       }
       if (action === 'new') {
-        const r = await request('tabs.new', { url: args.url });
+        const r = await request('tabs.new', { url: args.url, browser: args.browser });
         currentTabId = r.tabId;
         return text(`opened tab ${r.tabId}${quoted(r.title)} — ${r.url}`);
       }
@@ -524,7 +538,7 @@ async function runTool(name, args) {
       }
       if (action === 'close') {
         await request('tabs.close', { tabId: args.tabId });
-        if (Number(args.tabId) === currentTabId) currentTabId = null;
+        if (String(args.tabId) === String(currentTabId)) currentTabId = null;
         return text(`closed tab ${args.tabId}`);
       }
       return fail(`unknown tabs action: ${action}`);
@@ -645,7 +659,8 @@ const shutdown = (why) => {
   log(`shutting down: ${why}`);
   try { wss && wss.close(); } catch {}
   try { upstream && upstream.close(); } catch {}
-  process.exit(0);
+  Promise.resolve(mode === 'primary' && backends.firefox.close()).catch(() => {}).finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1000).unref();
 };
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));

@@ -6,8 +6,9 @@
 
 **Give your AI agent eyes and a visible hand in your browser.**
 
-A Chromium extension plus a small local bridge. Any agent that speaks MCP can read
-a page as compact text, then click, type, drag and draw on it with a cursor you can watch.
+A Chromium extension plus a small local bridge, with Firefox support built into the bridge.
+Any agent that speaks MCP can read a page as compact text, then click, type, drag and draw
+on it with a cursor you can watch.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6.svg)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-0f172a.svg)
@@ -55,7 +56,8 @@ To stop it, disable the extension at `chrome://extensions` or stop the bridge.
 
 ## Requirements
 
-- Chromium, Chrome or another Chromium-based browser, version 121 or later
+- Chromium, Chrome or another Chromium-based browser, version 121 or later,
+  or Firefox 128 or later (see [Firefox](#firefox))
 - A current version of Node.js, with npm
 - An agent that supports MCP over stdio
 
@@ -152,6 +154,49 @@ Start your agent. The extension popup should say **Connected to bridge**. Then a
 
 > Use ghosthand to open example.com and tell me what's on the page.
 
+## Firefox
+
+Firefox doesn't let extensions send trusted input, so in Firefox the bridge drives the
+browser directly over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), Firefox's
+built-in remote control. No extension is needed and the tools are the same.
+
+**1. Start Firefox with remote control on.** Quit Firefox first, then:
+
+```sh
+tools/firefox.sh                              # your normal profile
+tools/firefox.sh --profile ~/.ghosthand-ff    # or a separate one (recommended)
+```
+
+**2. That's it.** The same Ghosthand MCP server drives Chrome and Firefox together, and
+it connects to Firefox by itself when Firefox starts. `status` shows both browsers:
+
+```
+chrome: extension connected (v0.6.0)
+firefox: connected (Firefox 140, WebDriver BiDi on 127.0.0.1:9222)
+```
+
+`tabs` lists the tabs of both. Firefox tab ids start with `f` (`f3`), and passing a tab id
+to any tool works in that tab's browser. Calls without a tab id go to the browser used
+last; to open a tab in a specific one, use `tabs` with `action: "new"` and
+`browser: "firefox"`. The starting default is Chrome; change it with `"browser": "firefox"`
+in `~/.config/ghosthand/config.json`. If only one browser is running, everything goes there.
+
+Differences from Chrome:
+
+- **No token.** Firefox's remote-control port has no password: while it is on, any program
+  on this computer can control that Firefox. It only listens on 127.0.0.1. Use a separate
+  profile, and start Firefox normally when you don't need the agent.
+- Firefox shows a striped address bar and a robot icon while it is remote-controlled, and
+  sets `navigator.webdriver`, so sites can tell.
+- Only one remote-control client at a time: close other WebDriver tools first.
+- Firefox runs with its remote-control port on 9222. Change it with `"firefoxPort"` in
+  `config.json` (and `GHOSTHAND_FIREFOX_PORT` for `tools/firefox.sh`).
+- Snapshots of very large pages are slower (about 70 ms instead of 20 ms for 4,000
+  elements), because Firefox's sandbox for injected code adds overhead to every DOM access.
+- The cursor speed comes from `"speed"` in `config.json` (`normal`, `fast` or `instant`).
+- Clicks and drags bring a background tab to the front, as in Chrome, but screenshots
+  of background tabs work without switching to them.
+
 ## Demos
 
 **Getting past dark patterns.** On a fictional airline site, Claude gets past a cookie wall
@@ -239,6 +284,8 @@ agent ──MCP/stdio──> bridge ──ws://127.0.0.1:8765──> service wor
   and `viewportOnly: true` skips off-screen content.
 - **Cursor:** an SVG arrow in a shadow root that ignores pointer events, so it never
   blocks the page.
+- **Firefox:** the bridge connects to Firefox over WebDriver BiDi and injects the same
+  content script into a private sandbox in every frame; input goes through BiDi input actions.
 - **Input:** sent through `chrome.debugger`. If the debugger can't attach, Ghosthand falls
   back to synthetic DOM events and reports `trusted: false`. Before a trusted click it
   checks what is actually on top at that point: if a banner or modal covers the target,
