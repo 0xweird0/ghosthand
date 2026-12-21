@@ -11,9 +11,15 @@
  * Chrome debugger. Commands and results match the Chrome backend's.
  */
 import WebSocket from 'ws';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const AGENT_SRC = readFileSync(new URL('../../extension/content/agent.js', import.meta.url), 'utf8');
+// The extension's content script: from the repo when run from a checkout,
+// else the copy the npm package carries (made by `npm pack`).
+const AGENT_PATH = [new URL('../../extension/content/agent.js', import.meta.url), new URL('../page/agent.js', import.meta.url)]
+  .map((u) => fileURLToPath(u)).find(existsSync);
+if (!AGENT_PATH) throw new Error('Ghosthand page code (agent.js) not found');
+const AGENT_SRC = readFileSync(AGENT_PATH, 'utf8');
 const AGENT_FN = `function () {\n${AGENT_SRC}\n}`;
 const CALL_FN = 'function (m) { return globalThis.__ghosthandHandle(JSON.parse(m)); }';
 const TAGGED_FN = 'function (n) { return globalThis.__ghosthandTagged(n); }';

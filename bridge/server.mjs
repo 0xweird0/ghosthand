@@ -110,7 +110,7 @@ async function dispatch(cmd, args = {}, timeoutMs, prefer) {
     const live = (b) => backends[b].status().connected;
     browser = live(want) || !live(otherBrowser(want)) ? want : otherBrowser(want);
     if (!live(browser)) {
-      throw new Error('no browser connected — load the Ghosthand extension in Chrome, or start Firefox with tools/firefox.sh');
+      throw new Error(`no browser connected — load the Ghosthand extension in Chrome, or start Firefox with --remote-debugging-port=${FIREFOX_PORT}`);
     }
   }
   const result = await backends[browser].request(cmd, rest, timeoutMs);
@@ -148,8 +148,15 @@ function rejectAll(reason) {
   for (const [id, p] of pending) { clearTimeout(p.timer); p.reject(new Error(reason)); pending.delete(id); }
 }
 
+// The Ghosthand extension's id is fixed by the manifest key. Browsers stamp
+// its sockets with this origin and web pages can't fake it, so the bridge can
+// hand this extension the token instead of making the user paste it. (A
+// local program could fake it, but it could read the config file anyway.)
+const EXTENSION_ORIGINS = new Set(['chrome-extension://hpkbdojanpoobdodgdkpgpingnomjjii', ...(config.extensionOrigins || [])]);
+
 function onSocket(ws, req) {
   const peer = req.socket.remoteAddress;
+  const fromExtension = EXTENSION_ORIGINS.has(req.headers.origin);
   if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer)) {
     log(`rejected non-local peer ${peer}`);
     ws.close();
@@ -163,6 +170,12 @@ function onSocket(ws, req) {
 
     if (msg.type === 'hello' && !role) {
       if (!safeEqual(msg.token || '', TOKEN)) {
+        if (fromExtension && msg.role !== 'peer') {
+          log('paired the Ghosthand extension (sent it the token)');
+          ws.send(JSON.stringify({ type: 'paired', token: TOKEN }));
+          setTimeout(() => ws.close(), 50);
+          return;
+        }
         log('rejected: bad token');
         ws.send(JSON.stringify({ type: 'denied', reason: 'bad token' }));
         setTimeout(() => ws.close(), 50);
@@ -505,7 +518,7 @@ async function runTool(name, args) {
       return text([
         `bridge: v${VERSION} on ws://127.0.0.1:${PORT} (${mode}${mode === 'primary' && peers.size ? `, ${peers.size} peer(s)` : ''})`,
         `chrome: ${ch.connected ? `extension connected (v${ch.version})` : 'extension NOT connected'}`,
-        `firefox: ${ff.connected ? `connected (Firefox ${ff.browserVersion}, WebDriver BiDi on ${ff.endpoint})` : `not running — start it with tools/firefox.sh${ff.error && ff.error !== 'nothing listening' && ff.error !== 'not connected yet' ? ` (${ff.error})` : ''}`}`,
+        `firefox: ${ff.connected ? `connected (Firefox ${ff.browserVersion}, WebDriver BiDi on ${ff.endpoint})` : `not running — start it with firefox --remote-debugging-port=${FIREFOX_PORT}${ff.error && ff.error !== 'nothing listening' && ff.error !== 'not connected yet' ? ` (${ff.error})` : ''}`}`,
         ...(mismatch ? [`WARNING: versions differ — update the older one, then reload the extension or reconnect the MCP server`] : []),
         `browser: default ${DEFAULT_BROWSER}, last used ${lastBrowser}`,
         `current tab: ${currentTabId ?? '(active tab)'}`,
@@ -519,7 +532,7 @@ async function runTool(name, args) {
         // Every connected browser; headed by browser name when both are.
         const st = await bridgeStatus().catch(() => ({}));
         const live = ['chrome', 'firefox'].filter((b) => st[b] && st[b].connected);
-        if (!live.length) return fail('no browser connected — load the Ghosthand extension in Chrome, or start Firefox with tools/firefox.sh');
+        if (!live.length) return fail(`no browser connected — load the Ghosthand extension in Chrome, or start Firefox with --remote-debugging-port=${FIREFOX_PORT}`);
         const lists = await Promise.all(live.map((b) => request('tabs.list', { browser: b })
           .then((l) => ({ b, l }), (e) => ({ b, err: String(e.message || e) }))));
         const fmt = (l) => l.map((t) => `${t.active ? '*' : ' '} [${t.tabId}] ${t.title || '(untitled)'}\n     ${t.url}`).join('\n') || '(no tabs)';

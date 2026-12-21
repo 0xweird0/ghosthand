@@ -18,6 +18,8 @@ bridge/backends/
   firefox.mjs       drives Firefox over WebDriver BiDi (--browser=firefox)
 tools/firefox.sh    starts Firefox with remote control on
 test/e2e.mjs        end-to-end tests
+tools/bench/        head-to-head benchmark against other browser MCP servers (compare.mjs)
+tools/social-preview.py  renders docs/social-preview.png (GitHub's link preview image)
 tools/gen-icons.py  icon renderer
 tools/demo/         README demo recorders (record-site.mjs, record-chess.mjs) and compose.py
 store/              Chrome Web Store listing copy and icon
@@ -121,6 +123,17 @@ Bump `version` in `extension/manifest.json` before each upload; the store
 rejects a re-upload with an unchanged version.
 
 Also needs Python 3, `zip` and Chromium.
+
+**npm (not published yet).** `bridge/package.json` is set up as `ghosthand-mcp`
+(files list, `bin`, a `prepack` that copies `extension/content/agent.js` into
+`bridge/page/` for the Firefox backend), and a packed install was smoke-tested. Publishing
+needs an npm account with 2FA; once it is published, the README install can switch to
+`npx -y ghosthand-mcp`.
+
+**Benchmark.** `node tools/bench/compare.mjs` drives Ghosthand, Playwright MCP,
+Chrome DevTools MCP and Mozilla Firefox MCP on the same pages (competitors run
+from npm). Mozilla's server needs Firefox 153+: pass `--firefox=/path/to/firefox`.
+Update `docs/benchmark.md` and the README table from its output.
 
 ## Install the packed build locally
 

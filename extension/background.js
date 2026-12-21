@@ -68,10 +68,9 @@ async function connect() {
   let cfg;
   try {
     cfg = await getConfig();
-    if (!cfg.token) {
-      await setStatus({ state: 'no-token', detail: 'Set a token in the extension options.' });
-      return;
-    }
+    // No token yet: connect anyway. The bridge recognises this extension by
+    // its origin and hands the token over (see 'paired' below).
+    if (!cfg.token) await setStatus({ state: 'pairing', detail: 'Waiting for the bridge to pair.' });
     lastUrl = cfg.bridgeUrl;
     ws = new WebSocket(cfg.bridgeUrl);
     sock = ws;
@@ -88,7 +87,7 @@ async function connect() {
     backoff = 700;
     ws.send(JSON.stringify({
       type: 'hello',
-      token: cfg.token,
+      token: cfg.token || '',
       agent: 'ghosthand-extension',
       version: chrome.runtime.getManifest().version
     }));
@@ -102,6 +101,13 @@ async function connect() {
     if (msg.type === 'welcome') {
       authed = true;
       await setStatus({ state: 'connected', detail: msg.bridge || '' });
+      return;
+    }
+    // Automatic pairing: the bridge sends its token to this extension (it
+    // checks the socket's chrome-extension:// origin, which pages can't fake).
+    // Saving it reconnects through the storage listener below.
+    if (msg.type === 'paired' && typeof msg.token === 'string' && msg.token) {
+      await chrome.storage.local.set({ gcConfig: { ...(await getConfig()), token: msg.token } });
       return;
     }
     if (msg.type === 'denied') {
@@ -1004,10 +1010,6 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   await chrome.storage.local.set({ gcConfig: cfg });
   chrome.alarms.create('gc-keepalive', { periodInMinutes: 0.5 });
 
-  // First run: land the user on the pairing page instead of making them hunt.
-  if (details.reason === 'install' && !cfg.token) {
-    chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
-  }
   connect();
 });
 

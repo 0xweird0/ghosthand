@@ -636,19 +636,27 @@
     return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), rect: r };
   }
 
+  const outOfView = (r) => r.top < 8 || r.bottom > innerHeight - 8 || r.left < 0 || r.right > innerWidth;
+
   async function bringIntoView(el) {
-    const r = el.getBoundingClientRect();
-    const out = r.top < 8 || r.bottom > innerHeight - 8 || r.left < 0 || r.right > innerWidth;
-    if (out) {
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      // requestAnimationFrame never fires in a hidden tab; layout is synchronous
-      // there anyway, so just yield once.
-      if (document.visibilityState === 'visible') {
-        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
-      } else {
-        await new Promise((res) => setTimeout(res, 0));
-      }
+    if (!outOfView(el.getBoundingClientRect())) return;
+    // 'instant' beats a page's smooth-scroll CSS. Firefox, though, undoes an
+    // instant scroll a frame later while a text field has focus (it scrolls
+    // back towards the field); 'auto' sticks there, so retry with that.
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    await nextFrame();
+    if (outOfView(el.getBoundingClientRect())) {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+      await nextFrame();
     }
+  }
+
+  // Two animation frames, so layout and scroll have settled. A hidden tab
+  // never runs requestAnimationFrame (and lays out synchronously anyway), so
+  // there just yield once.
+  function nextFrame() {
+    if (document.visibilityState !== 'visible') return new Promise((res) => setTimeout(res, 0));
+    return new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
   }
 
   // ─────────────────────────────────────────────────────── hit testing ──
@@ -671,7 +679,7 @@
     return `[${refFor(el)}] ${role}${name ? ` "${trunc(name, 60)}"` : ''} <${el.tagName.toLowerCase()}>`;
   }
 
-  function clickablePoint(el, ref) {
+  function findClickablePoint(el) {
     const r = el.getBoundingClientRect();
     let firstHit = null;
     for (const [fx, fy] of PROBES) {
@@ -681,7 +689,20 @@
       if (receivesClick(el, hit)) return { x, y, rect: r };
       firstHit = firstHit || hit;
     }
-    throw new Error(`ref ${ref} is covered by ${describe(firstHit)} — close or click that first, or pass trusted=false`);
+    return { covered: firstHit };
+  }
+
+  // The page may still be settling (scroll anchoring after content above
+  // changed, a layout shift): before calling the target covered, look again
+  // a frame later.
+  async function clickablePoint(el, ref) {
+    let p = findClickablePoint(el);
+    if (p.covered) {
+      await nextFrame();
+      p = findClickablePoint(el);
+    }
+    if (p.covered) throw new Error(`ref ${ref} is covered by ${describe(p.covered)} — close or click that first, or pass trusted=false`);
+    return p;
   }
 
   // ──────────────────────────────────────────────────────────── frames ──
@@ -1085,7 +1106,7 @@
       case 'approach': {
         const el = elFor(a.ref);
         await bringIntoView(el);
-        const { x, y, rect } = clickablePoint(el, a.ref);
+        const { x, y, rect } = await clickablePoint(el, a.ref);
         const out = {
           x, y, left: rect.left, top: rect.top,
           w: Math.round(rect.width), h: Math.round(rect.height), tag: el.tagName.toLowerCase(), desc: describe(el)

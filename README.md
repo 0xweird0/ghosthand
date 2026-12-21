@@ -16,7 +16,7 @@ text, then click, type, drag and draw on it with a cursor you can watch.
 ![MCP](https://img.shields.io/badge/MCP-stdio-d97757.svg)
 ![Local only](https://img.shields.io/badge/runs-100%25%20local-22c55e.svg)
 
-[Install](#install) · [Firefox](#firefox) · [Demos](#demos) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety-first)
+[Install](#install) · [Firefox](#firefox) · [Benchmark](#benchmark) · [Demos](#demos) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety-first)
 
 ![Claude Code with Claude Haiku plays six opening moves against a chess.com bot, reading the board and dragging pieces with a visible cursor](docs/demo-chess.gif)
 
@@ -47,7 +47,9 @@ browser, and the `eval` tool runs any JavaScript in the page.
 - Use a **separate browser profile** without your email, banking or other important accounts.
 - Web pages can contain text written to trick an agent (prompt injection). Watch what it
   does and require approval for sensitive actions in your agent.
-- Keep the bridge token private. Any local program that has it can send commands.
+- The bridge only gives its token to the Ghosthand extension itself (recognised by its
+  extension id, which web pages can't fake). Keep the token in
+  `~/.config/ghosthand/config.json` private: any local program that has it can send commands.
 - Firefox's remote-control port has no token: while Firefox runs with it on, any local
   program can control that Firefox. Start it that way only when you need the agent.
 - Ghosthand itself sends nothing to a third party, but **your agent may send page content
@@ -70,31 +72,19 @@ Developed on Linux. Other systems are untested.
 
 ## Install
 
-For Firefox, do step 1, then see [Firefox](#firefox) instead of steps 2 and 3.
+Three steps: get the code, add the MCP server to your agent, then connect a browser.
+There is no token to copy; the extension pairs with the bridge by itself.
 
-**1. Get the code and install the bridge**
+**1. Get the code**
 
 ```sh
 git clone https://github.com/0xweird0/ghosthand.git
-cd ghosthand/bridge
-npm install
-node server.mjs --print-token
+cd ghosthand/bridge && npm install
 ```
 
-Copy the token it prints. It is stored in `~/.config/ghosthand/config.json`.
+**2. Add the MCP server to your agent**
 
-**2. Load the extension**
-
-1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Click **Load unpacked** and pick the `extension/` folder.
-
-**3. Pair them**
-
-Open the extension's **Options**, paste the token and click **Save**.
-
-**4. Connect your agent**
-
-Your agent starts the bridge itself. Use the absolute path to `server.mjs`.
+Use the absolute path to `bridge/server.mjs`; your agent starts the bridge itself.
 
 <details open>
 <summary><b>Claude Code</b></summary>
@@ -155,7 +145,15 @@ Many clients use this format:
 
 </details>
 
-**5. Try it**
+**3. Connect a browser**
+
+- **Chrome**, Edge, Brave or another Chromium browser: download `ghosthand-<version>.zip`
+  from the [latest release](https://github.com/0xweird0/ghosthand/releases/latest) and
+  unzip it. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**
+  and pick the unzipped folder.
+- **Firefox**: no extension needed, see [Firefox](#firefox).
+
+**4. Try it**
 
 Start your agent. The extension popup should say **Connected to bridge**. Then ask:
 
@@ -170,15 +168,18 @@ built-in remote control. No extension is needed and the tools are the same.
 **1. Start Firefox with remote control on.** Quit Firefox first, then:
 
 ```sh
-tools/firefox.sh                              # your normal profile
-tools/firefox.sh --profile ~/.ghosthand-ff    # or a separate one (recommended)
+mkdir -p ~/.ghosthand-ff
+firefox --remote-debugging-port=9222 --profile ~/.ghosthand-ff   # a separate profile (recommended)
 ```
+
+Leave out `--profile` to use your normal profile. From a checkout, `tools/firefox.sh`
+does the same and checks that Firefox came up.
 
 **2. That's it.** The same Ghosthand MCP server drives Chrome and Firefox together, and
 it connects to Firefox by itself when Firefox starts. `status` shows both browsers:
 
 ```
-chrome: extension connected (v0.6.0)
+chrome: extension connected (v0.7.0)
 firefox: connected (Firefox 140, WebDriver BiDi on 127.0.0.1:9222)
 ```
 
@@ -264,6 +265,24 @@ details show.
 `click`, `drag`, `type`, `hover` and `scroll` accept `speed: "normal" | "fast" | "instant"`.
 The default comes from the extension options.
 
+## Benchmark
+
+Against other browser MCP servers on the same pages, driven over MCP like an agent does
+([full results and method](docs/benchmark.md), [script](tools/bench/compare.mjs)):
+
+| | Ghosthand | Playwright MCP | Chrome DevTools MCP |
+|---|---|---|---|
+| Read Wikipedia's "Chess" article (tokens) | **75k** | 168k | 144k |
+| Read a GitHub repo page (tokens) | **11k** | 22k | 30k |
+| Reply to a click (tokens) | **8** | 60 | 9 |
+| Click (ms) | **40** | 609 | 282 |
+| Type (ms) | **8** | 54 | 313 |
+| Sees closed shadow DOM | ✓ | ✗ | ✓ |
+| Names icon-only buttons | ✓ | ✗ | ✗ |
+
+All three see iframes (cross-origin too) and send trusted clicks. Ghosthand ran with its
+cursor speed set to `instant`; the default glide adds a few hundred milliseconds.
+
 ## Glama listing
 
 Ghosthand is listed on [Glama](https://glama.ai/mcp/servers/0xweird0/ghosthand). There you can:
@@ -319,9 +338,8 @@ independent implementation with no code copied, and it is not affiliated with An
 
 | Popup says | Try |
 |---|---|
-| Not paired | Paste the token in the extension options |
-| Waiting for the bridge | Start your agent, or run `node server.mjs` in `bridge/` |
-| Bridge rejected the token | Run `node server.mjs --print-token` and paste it again |
+| Waiting for the bridge | Start your agent (it starts the bridge), or run `node server.mjs` in `bridge/` |
+| Bridge rejected the token | Only happens with a rebuilt extension that has a different id: paste the token from `~/.config/ghosthand/config.json` in its options |
 | Another copy is already connected | Disable the duplicate extension or close the other browser |
 
 | `status` says (Firefox) | Try |

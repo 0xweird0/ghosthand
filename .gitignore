@@ -16,3 +16,4 @@ config.json
 
 # local words for the demo privacy check
 tools/demo/private-words.txt
+bridge/page/

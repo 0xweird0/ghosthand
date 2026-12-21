@@ -25,7 +25,7 @@ async function refresh() {
   dot.className = 'dot';
 
   if (!res) { text.textContent = 'Extension not responding'; dot.classList.add('bad'); return; }
-  if (!res.hasToken) { text.textContent = 'Not paired — add token in Settings'; dot.classList.add('bad'); return; }
+  if (!res.hasToken) { text.textContent = 'Waiting for the bridge — start your agent'; dot.classList.add('wait'); return; }
   if (res.authed) { text.textContent = 'Connected to bridge'; dot.classList.add('ok'); return; }
   const st = (res.status && res.status.state) || 'disconnected';
   text.textContent =

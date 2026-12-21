@@ -4,13 +4,14 @@ async function load() {
   const { gcConfig } = await chrome.storage.local.get('gcConfig');
   const cfg = gcConfig || {};
 
-  // Deep-link pairing: options.html?token=...&url=ws://... saves automatically.
+  // Deep link: options.html?url=ws://...&token=...&speed=... saves at once.
+  // Without a token the bridge pairs the extension by itself.
   const q = new URLSearchParams(location.search);
-  if (q.get('token')) {
+  if (q.get('token') || q.get('url')) {
     const next = {
       ...cfg,
       bridgeUrl: q.get('url') || cfg.bridgeUrl || 'ws://127.0.0.1:8765',
-      token: q.get('token'),
+      token: q.get('token') || cfg.token || '',
       speed: q.get('speed') || cfg.speed || 'normal'
     };
     await chrome.storage.local.set({ gcConfig: next });
@@ -35,7 +36,7 @@ async function refresh() {
   dot.className = 'dot';
 
   if (!res) { text.textContent = 'Service worker not responding'; dot.classList.add('bad'); return; }
-  if (!res.hasToken) { text.textContent = 'No token set — paste one from the bridge.'; dot.classList.add('bad'); return; }
+  if (!res.hasToken) { text.textContent = 'Not paired yet — it pairs by itself once the bridge runs (start your agent).'; dot.classList.add('wait'); return; }
   if (res.authed) {
     text.textContent = `Connected to ${res.bridgeUrl}`;
     dot.classList.add('ok');

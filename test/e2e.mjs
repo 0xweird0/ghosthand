@@ -41,7 +41,6 @@ const CONNECTED = FIREFOX ? /firefox: connected \(Firefox/ : /chrome: extension 
 const MIXED = !FIREFOX && !opt['no-firefox'] && !!FIREFOX_BIN;
 // Throwaway HOME so the bridge gets its own config/token and never touches yours.
 const HOME_DIR = mkdtempSync(join(tmpdir(), 'gc-home-'));
-let TOKEN = '';
 
 // ───────────────────────────────────────────────────────────── fixture ──
 function bigPage() {
@@ -220,7 +219,6 @@ const bench = {};
 const a = mcp(BRIDGE, 'A');
 await a.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } });
 await sleep(400);
-TOKEN = JSON.parse(readFileSync(join(HOME_DIR, '.config/ghosthand/config.json'), 'utf8')).token;
 
 const chrome = FIREFOX
   ? spawn(FIREFOX_BIN, [
@@ -253,7 +251,8 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 
 // Chromium won't open chrome-extension:// URLs from the command line, so open
 // the pairing deep link through the DevTools HTTP endpoint.
-const pairUrl = `chrome-extension://${EXT_ID}/options.html?token=${TOKEN}&url=ws://127.0.0.1:${PORT}&speed=${opt.speed || 'normal'}`;
+// No token in the link: the bridge pairs the extension by itself (checked below).
+const pairUrl = `chrome-extension://${EXT_ID}/options.html?url=ws://127.0.0.1:${PORT}&speed=${opt.speed || 'normal'}`;
 for (let i = 0; i < 40 && !FIREFOX; i++) {
   try {
     const r = await fetch(`http://127.0.0.1:${PORT + 1}/json/new?${encodeURIComponent(pairUrl)}`, { method: 'PUT' });
@@ -271,8 +270,22 @@ try {
     connected = CONNECTED.test(s.text);
     if (!connected) await sleep(250);
   }
-  check(FIREFOX ? 'bridge connects to Firefox' : 'extension pairs with bridge', connected);
+  check(FIREFOX ? 'bridge connects to Firefox' : 'extension pairs with the bridge by itself (no token pasted)', connected);
   if (!connected) throw new Error('extension never connected:\n' + a.logs.join(''));
+
+  // Automatic pairing trusts only the extension's origin: a web page (any
+  // other origin) without the token gets nothing.
+  if (!FIREFOX) {
+    const { default: WS } = await import(join(dirname(BRIDGE), 'node_modules/ws/index.js'));
+    const reply = await new Promise((res) => {
+      const w = new WS(`ws://127.0.0.1:${PORT}`, { origin: 'https://evil.example' });
+      w.on('open', () => w.send(JSON.stringify({ type: 'hello', token: '', agent: 'ghosthand-extension', version: '0' })));
+      w.on('message', (m) => { res(JSON.parse(String(m))); w.close(); });
+      w.on('error', () => res({ type: 'error' }));
+      setTimeout(() => res({ type: 'timeout' }), 3000);
+    });
+    check('a web page origin without the token is refused', reply.type === 'denied' && !reply.token, JSON.stringify(reply));
+  }
 
   // open fixture
   const nt = await a.call('tabs', { action: 'new', url: `${BASE}/` });
@@ -344,7 +357,7 @@ try {
   for (const speed of ['fast', 'instant']) {
     const c = await a.call('click', { ref: refOf(full.text, /button "Add 3"/), speed });
     bench[`click_${speed}Ms`] = c.ms;
-    check(`click speed=${speed}`, !c.isError, `${c.ms.toFixed(0)}ms`);
+    check(`click speed=${speed}`, !c.isError, c.isError ? c.text : `${c.ms.toFixed(0)}ms`);
   }
 
   // hidden tab: no glide stall, no requestAnimationFrame hang on scroll-into-view

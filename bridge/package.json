@@ -1,16 +1,49 @@
 {
-  "name": "ghosthand-bridge",
-  "version": "0.6.0",
+  "name": "ghosthand-mcp",
+  "version": "0.7.0",
+  "description": "MCP server that gives AI agents a visible cursor in your real browser: Chrome (with the Ghosthand extension) and Firefox (over WebDriver BiDi)",
   "author": "0xweird0 (https://github.com/0xweird0)",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "MCP bridge for Ghosthand: drives Chrome (through the extension) and Firefox (over WebDriver BiDi)",
-  "bin": { "ghosthand-bridge": "./server.mjs" },
+  "bin": {
+    "ghosthand-mcp": "./server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "backends/",
+    "page/agent.js",
+    "README.md"
+  ],
   "scripts": {
     "start": "node server.mjs",
-    "token": "node server.mjs --print-token"
+    "token": "node server.mjs --print-token",
+    "prepack": "node -e \"require('fs').mkdirSync('page',{recursive:true});require('fs').copyFileSync('../extension/content/agent.js','page/agent.js')\""
   },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xweird0/ghosthand.git",
+    "directory": "bridge"
+  },
+  "homepage": "https://github.com/0xweird0/ghosthand#readme",
+  "bugs": {
+    "url": "https://github.com/0xweird0/ghosthand/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser-automation",
+    "ai-agents",
+    "claude-code",
+    "opencode",
+    "chrome",
+    "firefox",
+    "webdriver-bidi",
+    "cursor"
+  ],
   "dependencies": {
     "ws": "^8.18.0"
   }
