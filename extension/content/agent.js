@@ -48,14 +48,14 @@
   const S = {
     frameId: 0,
     counter: 1,
-    byRef: new Map(),     // ref -> WeakRef<Element>
-    frameIds: new WeakMap(), // <iframe> element -> its frameId, once it announced itself
-    refOf: new WeakMap(), // Element -> ref
-    host: null,
-    shadow: null,
+    byRef: new Map(),        // ref -> WeakRef<Element>
+    refOf: new WeakMap(),    // Element -> ref
+    frameIds: new WeakMap(), // <iframe> element -> its frameId, once linked
+    host: null,              // the cursor's shadow host
     pos: { x: Math.round(innerWidth / 2), y: Math.round(innerHeight / 2) },
-    speed: 'normal',      // normal | fast | instant — set per message by the SW
-    lastAction: ''
+    speed: 'normal',         // normal | fast | instant — set per message by the SW
+    active: null,            // deep active element, captured once per snapshot
+    rect: null               // last rect visibility() measured, reused by the walker
   };
 
   // ──────────────────────────────────────────────────────── small utils ──
@@ -145,6 +145,7 @@
       if (parseFloat(cs.opacity) < 0.02) return 'hide';
     }
     const r = el.getBoundingClientRect();
+    S.rect = r; // reused by the tree walker, so each node is measured once
     if (r.width < 1 || r.height < 1) return el.childElementCount ? 'pass' : 'hide';
     return 'show';
   }
@@ -152,17 +153,21 @@
   // Kept for wait_for and other single-element checks.
   const visible = (el) => visibility(el) === 'show';
 
-  function inViewport(el, margin = 200) {
-    const r = el.getBoundingClientRect();
+  function inViewport(r, margin = 200) {
     return r.bottom > -margin && r.top < innerHeight + margin &&
            r.right > -margin && r.left < innerWidth + margin;
   }
+
+  // " @x,y wxh": center and size in viewport pixels, at the end of a line so
+  // the SW can shift it by a frame's offset with an end-anchored regex.
+  const rectTag = (r) =>
+    ` @${Math.round(r.left + r.width / 2)},${Math.round(r.top + r.height / 2)} ${Math.round(r.width)}x${Math.round(r.height)}`;
 
   function roleOf(el) {
     const explicit = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
     if (explicit) return explicit.replace(/[^A-Za-z-]/g, '') || 'generic';
     if (el.tagName === 'INPUT') return INPUT_ROLE[(el.getAttribute('type') || 'text').toLowerCase()] || 'textbox';
-    return ROLE[el.tagName] || 'generic';
+    return ROLE[el.tagName] || (el.localName === 'svg' ? 'graphics' : 'generic'); // SVG tag names are lowercase
   }
 
   function labelText(el) {
@@ -243,8 +248,64 @@
       const own = ownText(el);
       if (own) return { name: trunc(own, 140), leaf: false };
     }
-    const ttl = el.getAttribute('title');
-    return { name: ttl ? clean(ttl) : '', leaf: false };
+    return { name: hintName(el, role), leaf: false };
+  }
+
+  // Last resort for elements with no text at all, typically icon-only
+  // buttons. Tried in order: a tooltip attribute; an <img alt>; on the icon
+  // itself an SVG <title>/aria-label, a glyph attribute (data-icon,
+  // data-glyph, <ion-icon name>) or a sprite id (<use href="#icon-bell">);
+  // then an icon class ("icon-bell", "fa-trash", "friends-icon"). Only
+  // reached when every other name source came up empty, so normal nodes
+  // never pay for it.
+  const TOOLTIP_ATTRS = ['title', 'data-tooltip', 'data-tooltip-content', 'data-title', 'data-tip',
+    'data-original-title', 'tooltip', 'mattooltip'];
+  const GLYPH_ATTRS = ['data-icon', 'data-glyph', 'data-icon-name', 'data-testid'];
+  const ICON_PREFIX = /^(?:icon|ico|fa|fas|far|bi|mdi|ti|lucide|glyph|svg-icon)[-_]([a-z][\w-]*)$/i;
+  const ICON_SUFFIX = /^([a-z][\w-]*?)[-_]icon$/i;
+  // Class names that describe layout or style, not what the icon means.
+  const ICON_NOISE = /^(?:solid|regular|light|thin|duotone|brands?|lg|sm|xs|xl|[0-9]+x|fw|spin|default|glyph)$|(?:^|[-_])(?:button|btn|size|wrapper|wrap|container|small|medium|large)(?:[-_]|$)/i;
+  const STYLE_SUFFIX = /[-_](?:fill|filled|outline|outlined|solid|line|regular|bold|thin|sharp|round(?:ed)?)$/i;
+  const words = (s) => trunc(clean(String(s).replace(STYLE_SUFFIX, '').replace(/[-_]+/g, ' ')), 60);
+  const attrText = (el, names) => {
+    for (const a of names) { const v = el.getAttribute(a); if (v && clean(v)) return v; }
+    return '';
+  };
+
+  function iconFromClasses(el) {
+    for (const c of el.classList) {
+      const m = ICON_PREFIX.exec(c) || ICON_SUFFIX.exec(c);
+      if (m && !ICON_NOISE.test(m[1])) return words(m[1]);
+    }
+    return '';
+  }
+
+  // Name of an icon element (<svg>, <i>, <span class="icon">, <ion-icon>…)
+  // from what it declares; class names are a separate, weaker fallback.
+  function iconName(icon) {
+    if (icon.localName === 'svg') {
+      const t = icon.querySelector('title');
+      if (t && clean(t.textContent)) return trunc(clean(t.textContent), 80);
+      const al = icon.getAttribute('aria-label');
+      if (al && clean(al)) return trunc(clean(al), 80);
+    }
+    const glyph = attrText(icon, icon.localName.includes('-') ? [...GLYPH_ATTRS, 'name'] : GLYPH_ATTRS);
+    if (glyph) return words(glyph);
+    const use = icon.localName === 'svg' && icon.querySelector('use');
+    const href = (use && (use.getAttribute('href') || use.getAttribute('xlink:href'))) || '';
+    return href.includes('#') ? words(href.slice(href.lastIndexOf('#') + 1).replace(/^(?:icon|svg)[-_]/i, '')) : '';
+  }
+
+  function hintName(el, role) {
+    const tip = attrText(el, TOOLTIP_ATTRS);
+    if (tip) return trunc(clean(tip), 80);
+    if (!INTERACTIVE.has(role) && role !== 'image' && role !== 'graphics') return words(attrText(el, GLYPH_ATTRS));
+    const img = el.querySelector('img[alt]:not([alt=""])');
+    if (img && clean(img.alt)) return trunc(clean(img.alt), 80);
+    const icons = [el, ...el.querySelectorAll('svg, i, [class*="icon" i], [data-icon], [data-glyph]')];
+    for (const icon of icons) { const n = iconName(icon); if (n) return n; }
+    for (const icon of icons) { const n = iconFromClasses(icon); if (n) return n; }
+    return '';
   }
 
   function isSensitive(el) {
@@ -326,7 +387,8 @@
       const vis = visibility(el);
       if (vis === 'hide') return;
       if (vis === 'pass') return walkChildren(el, depth);
-      if (viewportOnly && !inViewport(el)) return;
+      const rect = S.rect;
+      if (viewportOnly && !inViewport(rect)) return;
 
       const isFrame = el.tagName === 'IFRAME' || el.tagName === 'FRAME';
       const role = isFrame ? 'iframe' : roleOf(el);
@@ -350,6 +412,7 @@
       let line = (interactiveOnly ? '' : ' '.repeat(depth)) + `[${ref}] ${role}`;
       if (name) line += ` "${esc(name)}"`;
       if (attrs.length) line += ' ' + attrs.join(' ');
+      if (opts.rects) line += rectTag(rect);
       lines.push(line);
       count++;
 
@@ -438,7 +501,6 @@
 
     document.documentElement.appendChild(host);
     S.host = host;
-    S.shadow = root;
     S.$arrow = root.querySelector('.arrow');
     S.$ring = root.querySelector('.ring');
     S.$box = root.querySelector('.box');
@@ -611,10 +673,39 @@
   // iframes inside shadow DOM, which window.frames leaves out, the child posts
   // its id to its parent window instead ('announce'), the parent matches
   // event.source to one of its iframes and reports the link to the SW.
-  function frameElements() {
-    const els = [...document.querySelectorAll('iframe,frame')];
-    for (const sr of allShadowRoots()) els.push(...sr.querySelectorAll('iframe,frame'));
-    return els;
+  const frameElements = () => deepQueryAll('iframe,frame');
+
+  // querySelectorAll over the document and every shadow root.
+  function deepQueryAll(sel) {
+    const out = [...document.querySelectorAll(sel)];
+    for (const sr of allShadowRoots()) out.push(...sr.querySelectorAll(sel));
+    return out;
+  }
+
+  // The <input type=file> an upload targets: the ref itself, its label's
+  // control, one inside it, or the only one near it (drop zones often keep a
+  // hidden input beside the visible button). No ref: the page's only one.
+  function fileInputFor(ref) {
+    const isFile = (el) => el && el.localName === 'input' && el.type === 'file';
+    if (ref == null) {
+      const all = deepQueryAll('input[type=file]');
+      if (all.length === 1) return all[0];
+      throw new Error(all.length ? `${all.length} file inputs on this page — pass the ref of one, or of its label or button`
+        : 'no file input on this page');
+    }
+    const el = elFor(ref);
+    if (isFile(el)) return el;
+    const label = el.localName === 'label' ? el : el.closest('label');
+    if (label && isFile(label.control)) return label.control;
+    const sr = shadowOf(el);
+    const inside = el.querySelector('input[type=file]') || (sr && sr.querySelector('input[type=file]'));
+    if (inside) return inside;
+    for (let up = el.parentElement, i = 0; up && i < 3; up = up.parentElement, i++) {
+      const near = up.querySelectorAll('input[type=file]');
+      if (near.length === 1) return near[0];
+      if (near.length > 1) break;
+    }
+    throw new Error(`ref ${ref} is not a file input, and no single file input belongs to it`);
   }
 
   addEventListener('message', (e) => {
@@ -811,7 +902,7 @@
     await glideTo(x, y);
     showBox(rect, 'hover');
     mouseSeq(el, { x, y }, 'move');
-    return { hovered: ref };
+    return { hovered: ref, desc: describe(el) };
   }
 
   async function opScroll(ref, { dy = 0, dx = 0 } = {}) {
@@ -845,7 +936,19 @@
     return false;
   }
 
+  // A visible input/textarea whose value contains text (shadow roots included).
+  function fieldHasText(roots, text) {
+    const scopes = [document, ...roots];
+    for (const root of scopes) {
+      for (const f of root.querySelectorAll('input:not([type=hidden]):not([type=password]), textarea')) {
+        if (f.value && f.value.includes(text) && visible(f)) return true;
+      }
+    }
+    return false;
+  }
+
   function opWait({ text, selector, timeoutMs = 8000 } = {}) {
+    const t0 = performance.now();
     return new Promise((resolve, reject) => {
       let done = false;
       let queued = false;
@@ -863,6 +966,7 @@
         }
         return roots;
       };
+      const elapsed = () => Math.round(performance.now() - t0);
       const finish = (fn, v) => {
         if (done) return;
         done = true;
@@ -883,15 +987,19 @@
               if (e && visible(e)) { el = e; break; }
             }
           }
-          if (el) return finish(resolve, { found: 'selector', selector });
+          if (el) return finish(resolve, { found: 'selector', selector, ms: elapsed() });
         }
         if (text) {
           const b = document.body;
           if (b && b.textContent.includes(text) && b.innerText.includes(text)) {
-            return finish(resolve, { found: 'text', text });
+            return finish(resolve, { found: 'text', text, ms: elapsed() });
           }
-          if (shadowRoots().some((sr) => shadowHasText(sr, text))) {
-            return finish(resolve, { found: 'text', text, inShadow: true });
+          const roots = shadowRoots();
+          if (roots.some((sr) => shadowHasText(sr, text))) {
+            return finish(resolve, { found: 'text', text, inShadow: true, ms: elapsed() });
+          }
+          if (fieldHasText(roots, text)) {
+            return finish(resolve, { found: 'text', text, inField: true, ms: elapsed() });
           }
         }
       };
@@ -963,7 +1071,7 @@
         const { x, y, rect } = clickablePoint(el, a.ref);
         const out = {
           x, y, left: rect.left, top: rect.top,
-          w: Math.round(rect.width), h: Math.round(rect.height), tag: el.tagName.toLowerCase()
+          w: Math.round(rect.width), h: Math.round(rect.height), tag: el.tagName.toLowerCase(), desc: describe(el)
         };
         if (a.noGlide) return out;
         await glideTo(x, y);
@@ -978,8 +1086,21 @@
         else { ensureCursor(); place(a.x, a.y); }
         if (a.box) showBox(a.box, a.label);
         if (a.ripple) ripple(a.x, a.y);
-        return { x: a.x, y: a.y };
+        // hit: what is under the point, so an x,y click can say what it hit.
+        if (!a.hit) return { x: a.x, y: a.y };
+        // Report the control, not the icon or span inside it that was hit.
+        const el = deepElementFromPoint(a.x, a.y);
+        const control = el && (el.closest(INTERACTIVE_SEL) || el);
+        return { x: a.x, y: a.y, hit: control ? describe(control) : '(nothing — outside the page)' };
       }
+      case 'markFileInput': {
+        const input = fileInputFor(a.ref);
+        input.setAttribute('data-gh-upload', a.nonce);
+        return { input: describe(input) };
+      }
+      case 'unmarkFileInput':
+        for (const el of deepQueryAll(`[data-gh-upload="${a.nonce}"]`)) el.removeAttribute('data-gh-upload');
+        return { ok: true };
       case 'visibility':
         return document.visibilityState;
       case 'frameOffset':
@@ -1001,10 +1122,6 @@
         if (window.parent === window) return { top: true };
         window.parent.postMessage({ __gcWhoami: S.frameId, nonce: a.nonce }, '*');
         return { announced: S.frameId };
-      case 'ripple': {
-        ripple(a.x, a.y);
-        return { ok: true };
-      }
       case 'focus': {
         const el = elFor(a.ref);
         await bringIntoView(el);

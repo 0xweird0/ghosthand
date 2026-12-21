@@ -14,7 +14,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { createServer } from 'node:http';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
@@ -154,6 +154,7 @@ function onSocket(ws, req) {
       clientInfo = { agent: msg.agent, version: msg.version, since: Date.now() };
       dupRejects = 0;
       log(`extension connected (${msg.agent} v${msg.version})`);
+      if (msg.version !== VERSION) log(`WARNING: extension v${msg.version} and bridge v${VERSION} differ — update the older one`);
       ws.send(JSON.stringify({ type: 'welcome', bridge: `ws://127.0.0.1:${config.port}` }));
       return;
     }
@@ -337,213 +338,130 @@ const fail = (s) => ({ content: [{ type: 'text', text: s }], isError: true });
 let currentTabId = null;
 
 // ───────────────────────────────────────────────────────────────── tools ──
+const TAB = { type: 'number', description: 'Defaults to the tab this session last opened, else the active tab' };
+const REF = { type: 'string', description: 'Ref from snapshot, e.g. "14", or "123:4" inside a frame' };
+const SPEED = { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' };
+const POINT = { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 };
+const tool = (name, description, properties = {}, required = []) => ({
+  name, description,
+  inputSchema: { type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false }
+});
+
 const TOOLS = [
-  {
-    name: 'status',
-    description: 'Bridge + extension connection status. Call this first if something feels broken.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
-  },
-  {
-    name: 'tabs',
-    description: 'List open tabs, or open/activate/close one.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'new', 'activate', 'close'], default: 'list' },
-        url: { type: 'string', description: 'For action=new' },
-        tabId: { type: 'number', description: 'For action=activate|close' }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'navigate',
-    description: 'Navigate a tab to a URL and wait for load. Defaults to the active tab.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        url: { type: 'string' },
-        tabId: { type: 'number' }
-      },
-      required: ['url'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'snapshot',
-    description:
-      'Read the page as a compact text tree of ref-addressable nodes: `[ref] role "name" state`. ' +
-      'Refs are what click/type/hover take and stay valid until the page navigates. ' +
-      'Use mode="interactive" for a much smaller list of just actionable elements + headings, ' +
-      'and viewportOnly=true to skip what is off-screen. Shadow DOM is included, and iframes are expanded ' +
-      'under their iframe line with frame-prefixed refs like "123:4", which every tool accepts.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        mode: { type: 'string', enum: ['full', 'interactive'], default: 'full' },
-        viewportOnly: { type: 'boolean', default: false, description: 'Only nodes in or near the viewport' },
-        tabId: { type: 'number' },
-        maxDepth: { type: 'number', description: 'Default 24' },
-        maxNodes: { type: 'number', description: 'Default 1200' }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'click',
-    description: 'Move the virtual cursor to an element and click it with real CDP input (trusted). Set trusted=false for synthetic DOM events. ' +
-      'If another element covers the target (cookie banner, modal), it errors and names the covering element\'s ref instead of clicking it. ' +
-      'A background tab is brought to the front first, since Chrome holds back trusted mouse input for hidden tabs. ' +
-      'For things without a ref (canvas, game boards, maps) pass viewport coordinates x and y instead.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ref: { type: 'string', description: 'Ref from snapshot, e.g. "14" (or "3:14" inside frame 3)' },
-        x: { type: 'number', description: 'Viewport x in CSS pixels, when there is no ref' },
-        y: { type: 'number', description: 'Viewport y in CSS pixels, when there is no ref' },
-        trusted: { type: 'boolean', default: true },
-        speed: { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' },
-        tabId: { type: 'number' }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'drag',
-    description:
-      'Press, move and release the mouse with trusted input: move pieces, drag sliders or items, draw on a canvas. ' +
-      'Give from+to for one drag, path for one stroke, or strokes for several. Points are [x, y] in viewport CSS pixels, ' +
-      'or relative to the top-left of ref when ref is given. Points are joined with straight lines.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ref: { type: 'string', description: 'Optional element; points become relative to its top-left corner' },
-        from: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
-        to: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
-        path: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
-        strokes: { type: 'array', items: { type: 'array', items: { type: 'array', items: { type: 'number' } } } },
-        speed: { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' },
-        tabId: { type: 'number' }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'type',
-    description:
-      'Focus a field and insert text through CDP (trusted), so React/Vue/canvas inputs all see it. ' +
-      'Omit ref to type into the focused element. submit=true presses Enter.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ref: { type: 'string' },
-        text: { type: 'string' },
-        clear: { type: 'boolean', default: true, description: 'Replace (true) or append (false)' },
-        submit: { type: 'boolean', default: false },
-        trusted: { type: 'boolean', default: true },
-        speed: { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' },
-        tabId: { type: 'number' }
-      },
-      required: ['text'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'key',
-    description:
-      'Press a key or combo on the focused element with trusted CDP input: "Enter", "Escape", "Tab", ' +
-      '"ArrowDown", "PageDown", "F5", "Control+a", "Shift+Tab", "Meta+Shift+z", a single character…',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        keys: { type: 'string' },
-        tabId: { type: 'number' }
-      },
-      required: ['keys'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'hover',
-    description: 'Glide the cursor to an element and dispatch mouseover/mousemove (reveals menus, tooltips).',
-    inputSchema: {
-      type: 'object',
-      properties: { ref: { type: 'string' }, tabId: { type: 'number' }, speed: { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' }, },
-      required: ['ref'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'scroll',
-    description: 'Scroll the page or an element. Positive dy scrolls down.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ref: { type: 'string', description: 'Optional scroll container' },
-        dy: { type: 'number', default: 600 },
-        dx: { type: 'number', default: 0 },
-        tabId: { type: 'number' },
-        speed: { type: 'string', enum: ['normal', 'fast', 'instant'], description: 'Cursor animation; defaults to the extension setting' },
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'screenshot',
-    description: 'Capture the visible tab. Returns the image inline plus the saved file path.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'number' },
-        format: { type: 'string', enum: ['jpeg', 'png'], default: 'jpeg' },
-        quality: { type: 'number', description: 'JPEG quality 1-100, default 70' }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'eval',
-    description:
-      "Evaluate a JS expression in the page's main world over CDP (page globals available; promises are awaited). " +
-      'Falls back to the extension isolated world if the debugger cannot attach. Returns JSON.',
-    inputSchema: {
-      type: 'object',
-      properties: { expression: { type: 'string' }, tabId: { type: 'number' } },
-      required: ['expression'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'wait_for',
-    description: 'Wait until text appears or a selector matches and is visible (shadow DOM included).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        text: { type: 'string' },
-        selector: { type: 'string' },
-        timeoutMs: { type: 'number', default: 8000 },
-        tabId: { type: 'number' }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'highlight',
-    description: 'Show the cursor and a highlight ring on an element without clicking it.',
-    inputSchema: {
-      type: 'object',
-      properties: { ref: { type: 'string' }, tabId: { type: 'number' } },
-      required: ['ref'],
-      additionalProperties: false
-    }
-  }
+  tool('status', 'Bridge + extension connection status and versions. Call this first if something feels broken.'),
+  tool('tabs', 'List open tabs, or open/activate/close one.', {
+    action: { type: 'string', enum: ['list', 'new', 'activate', 'close'], default: 'list' },
+    url: { type: 'string', description: 'For action=new' },
+    tabId: { type: 'number', description: 'For action=activate|close' }
+  }),
+  tool('navigate', 'Navigate a tab to a URL and wait for load.', { url: { type: 'string' }, tabId: TAB }, ['url']),
+  tool('snapshot',
+    'Read the page as a compact text tree of ref-addressable nodes: `[ref] role "name" state`. ' +
+    'Refs are what the other tools take and stay valid until the page navigates. Shadow DOM is included, and ' +
+    'iframes are expanded under their iframe line with frame refs like "123:4". mode="interactive" lists only ' +
+    'actionable elements and headings; viewportOnly=true skips what is off-screen; rects=true adds each node\'s ' +
+    'center and size in viewport pixels (`@x,y wxh`), for clicking by coordinates.', {
+      mode: { type: 'string', enum: ['full', 'interactive'], default: 'full' },
+      viewportOnly: { type: 'boolean', default: false, description: 'Only nodes in or near the viewport' },
+      rects: { type: 'boolean', default: false, description: 'Add `@x,y wxh` (center, size) to every node' },
+      maxDepth: { type: 'number', description: 'Default 24' },
+      maxNodes: { type: 'number', description: 'Default 1200' },
+      tabId: TAB
+    }),
+  tool('click',
+    'Move the cursor to an element and click it with real, trusted CDP input (trusted=false: synthetic DOM events). ' +
+    'If something covers the target (cookie banner, modal), it errors and names the covering element\'s ref. ' +
+    'For targets without a ref (canvas, boards, maps) pass viewport x and y; the result names the element hit. ' +
+    'A background tab is brought to the front first: Chrome holds back trusted mouse input for hidden tabs.', {
+      ref: REF,
+      x: { type: 'number', description: 'Viewport x in CSS pixels, when there is no ref' },
+      y: { type: 'number', description: 'Viewport y in CSS pixels, when there is no ref' },
+      trusted: { type: 'boolean', default: true },
+      speed: SPEED, tabId: TAB
+    }),
+  tool('drag',
+    'Press, move and release the mouse with trusted input: move pieces, drag sliders or items, draw on a canvas. ' +
+    'Give from+to for one drag, path for one stroke, or strokes for several. Points are [x, y] in viewport CSS pixels, ' +
+    'or relative to the top-left of ref when ref is given. Points are joined with straight lines.', {
+      ref: { ...REF, description: 'Optional element; points become relative to its top-left corner' },
+      from: POINT, to: POINT,
+      path: { type: 'array', items: POINT },
+      strokes: { type: 'array', items: { type: 'array', items: POINT } },
+      speed: SPEED, tabId: TAB
+    }),
+  tool('type',
+    'Focus a field and insert text through CDP (trusted), so React/Vue/canvas inputs all see it. ' +
+    'Omit ref to type into the focused element. submit=true presses Enter.', {
+      ref: REF,
+      text: { type: 'string' },
+      clear: { type: 'boolean', default: true, description: 'Replace (true) or append (false)' },
+      submit: { type: 'boolean', default: false },
+      trusted: { type: 'boolean', default: true },
+      speed: SPEED, tabId: TAB
+    }, ['text']),
+  tool('upload',
+    'Put local files into a file input, as if chosen in the file picker (the page sees normal change events). ' +
+    'ref may be the <input type=file> itself, its <label>, or an element containing it; omit ref when the page ' +
+    'has a single file input. Not supported inside cross-origin iframes.', {
+      ref: REF,
+      files: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Paths on this machine (absolute, ~/, or relative to the agent\'s directory)' },
+      tabId: TAB
+    }, ['files']),
+  tool('key',
+    'Press a key or combo on the focused element with trusted CDP input: "Enter", "Escape", "Tab", ' +
+    '"ArrowDown", "PageDown", "F5", "Control+a", "Shift+Tab", "Meta+Shift+z", a single character…',
+    { keys: { type: 'string' }, tabId: TAB }, ['keys']),
+  tool('hover', 'Move the cursor to an element and dispatch mouseover/mousemove (reveals menus, tooltips).',
+    { ref: REF, speed: SPEED, tabId: TAB }, ['ref']),
+  tool('scroll', 'Scroll the page or an element. Positive dy scrolls down.', {
+    ref: { ...REF, description: 'Optional scroll container' },
+    dy: { type: 'number', default: 600 },
+    dx: { type: 'number', default: 0 },
+    speed: SPEED, tabId: TAB
+  }),
+  tool('screenshot', 'Capture the visible tab. Returns the image inline plus the saved file path.', {
+    format: { type: 'string', enum: ['jpeg', 'png'], default: 'jpeg' },
+    quality: { type: 'number', description: 'JPEG quality 1-100, default 70' },
+    tabId: TAB
+  }),
+  tool('eval',
+    "Evaluate a JS expression in the page's main world over CDP (page globals available; promises are awaited). " +
+    'Falls back to the extension isolated world if the debugger cannot attach. Returns JSON.',
+    { expression: { type: 'string' }, tabId: TAB }, ['expression']),
+  tool('wait_for',
+    'Wait until text appears (page text or a form field\'s value) or a selector matches and is visible. ' +
+    'Shadow DOM included.', {
+      text: { type: 'string' },
+      selector: { type: 'string' },
+      timeoutMs: { type: 'number', default: 8000 },
+      tabId: TAB
+    }),
+  tool('highlight', 'Show the cursor and a highlight ring on an element without clicking it.', { ref: REF, tabId: TAB }, ['ref'])
 ];
 
-const PAGE_TOOLS = new Set(['navigate', 'snapshot', 'click', 'drag', 'type', 'key', 'hover', 'scroll', 'screenshot', 'eval', 'wait_for', 'highlight']);
+const PAGE_TOOLS = new Set(TOOLS.map((t) => t.name).filter((n) => n !== 'status' && n !== 'tabs'));
 const isGoneTab = (e) => /no tab with id|tab .* (closed|not found)/i.test(String((e && e.message) || e));
 
+// A bridge and extension from different releases may disagree on commands.
+// Say so once per extension connection, on the first tool result.
+let versionWarnedFor = null;
+async function versionNote() {
+  const ext = await bridgeStatus().catch(() => null);
+  if (!ext || !ext.connected || !ext.version || ext.version === VERSION || versionWarnedFor === ext.version) return null;
+  versionWarnedFor = ext.version;
+  return `(note: bridge v${VERSION} and extension v${ext.version} differ — update the older one, ` +
+    'then reload the extension or reconnect the MCP server)';
+}
+
 async function callTool(name, args) {
-  // Default every page-scoped call to the tab this bridge last opened.
+  const result = await callOnTab(name, args);
+  const note = name === 'status' ? null : await versionNote();
+  if (note) result.content.unshift({ type: 'text', text: note });
+  return result;
+}
+
+// Default every page-scoped call to the tab this bridge last opened.
+async function callOnTab(name, args) {
   const implicit = PAGE_TOOLS.has(name) && args.tabId == null && currentTabId != null;
   if (!implicit) return runTool(name, args);
   try {
@@ -559,18 +477,34 @@ async function callTool(name, args) {
   }
 }
 
+// ── result wording: one readable line per action ──
+const quoted = (s) => (s ? ` "${s}"` : '');
+const target = (r) => `${r.tag ? ` <${r.tag}>` : ''}${quoted(r.text)}`;
+const extras = (r) =>
+  (r.navigated ? ' — the page navigated' : '') +
+  (r.broughtToFront ? ' (brought the tab to the front first)' : '') +
+  (r.trusted === false ? ` (synthetic events${r.note ? `: ${r.note}` : ''})` : '');
+
+function resolveFiles(files) {
+  const paths = files.map((f) => resolve(String(f).replace(/^~(?=$|\/)/, homedir())));
+  const bad = paths.filter((p) => !existsSync(p) || !statSync(p).isFile());
+  if (bad.length) throw new Error(`not a file: ${bad.join(', ')}`);
+  return paths;
+}
+
 async function runTool(name, args) {
   switch (name) {
     case 'status': {
       const ext = await bridgeStatus().catch(() => ({ connected: false }));
-      const lines = [
-        `bridge: ws://127.0.0.1:${config.port} (${mode}${mode === 'primary' && peers.size ? `, ${peers.size} peer(s)` : ''})`,
-        `extension: ${ext.connected ? `connected (${ext.agent} v${ext.version})` : 'NOT connected'}`,
+      const mismatch = ext.connected && ext.version && ext.version !== VERSION;
+      return text([
+        `bridge: v${VERSION} on ws://127.0.0.1:${config.port} (${mode}${mode === 'primary' && peers.size ? `, ${peers.size} peer(s)` : ''})`,
+        `extension: ${ext.connected ? `connected (v${ext.version})` : 'NOT connected'}`,
+        ...(mismatch ? [`WARNING: versions differ — update the older one, then reload the extension or reconnect the MCP server`] : []),
         `current tab: ${currentTabId ?? '(active tab)'}`,
         `config: ${CONFIG_PATH}`,
         `shots: ${SHOT_DIR}`
-      ];
-      return text(lines.join('\n'));
+      ].join('\n'));
     }
     case 'tabs': {
       const action = args.action || 'list';
@@ -581,24 +515,24 @@ async function runTool(name, args) {
       if (action === 'new') {
         const r = await request('tabs.new', { url: args.url });
         currentTabId = r.tabId;
-        return text(JSON.stringify(r));
+        return text(`opened tab ${r.tabId}${quoted(r.title)} — ${r.url}`);
       }
       if (action === 'activate') {
         const r = await request('tabs.activate', { tabId: args.tabId });
         currentTabId = r.tabId;
-        return text(JSON.stringify(r));
+        return text(`activated tab ${r.tabId} — ${r.url}`);
       }
       if (action === 'close') {
-        const r = await request('tabs.close', { tabId: args.tabId });
+        await request('tabs.close', { tabId: args.tabId });
         if (Number(args.tabId) === currentTabId) currentTabId = null;
-        return text(JSON.stringify(r));
+        return text(`closed tab ${args.tabId}`);
       }
       return fail(`unknown tabs action: ${action}`);
     }
     case 'navigate': {
       const r = await request('navigate', { url: args.url, tabId: args.tabId }, 60000);
       currentTabId = r.tabId;
-      return text(JSON.stringify(r));
+      return text(`tab ${r.tabId} loaded${quoted(r.title)} — ${r.url} (${r.ms}ms)`);
     }
     case 'snapshot': {
       const r = await request('snapshot', args, 60000);
@@ -607,22 +541,34 @@ async function runTool(name, args) {
     }
     case 'click': {
       const r = await request('click', args);
-      return text(`clicked ${r.clicked}${r.tag ? ` <${r.tag}>` : ''}${r.text ? ` "${r.text}"` : ''}${r.navigated ? ' — the page navigated' : ''}${r.broughtToFront ? ' (brought the tab to the front first)' : ''}`);
+      // "clicked [7] button "Go" <button>" for refs, "clicked 50,40 → [9] …" for points
+      const what = r.desc ? r.desc : r.hit ? `${r.clicked} → ${r.hit}` : `${r.clicked}${target(r)}`;
+      return text(`clicked ${what}${extras(r)}`);
     }
     case 'drag': {
       const r = await request('drag', args, 120000);
-      return text(`dragged ${r.strokes} stroke${r.strokes === 1 ? '' : 's'} (${r.points} points)${r.broughtToFront ? ' (brought the tab to the front first)' : ''}`);
+      return text(`dragged ${r.strokes} stroke${r.strokes === 1 ? '' : 's'} (${r.points} points)${extras(r)}`);
     }
     case 'type': {
       const r = await request('type', args);
-      return text(`typed ${r.typed} chars${r.into ? ` into <${r.into}>` : ''}${r.submit ? ' and submitted' : ''}${r.navigated ? ' — the page navigated' : ''}`);
+      return text(`typed ${r.typed} chars${r.into ? ` into <${r.into}>` : ''}${r.submit ? ' and submitted' : ''}${extras(r)}`);
     }
-    case 'key':
-      return text(JSON.stringify(await request('key', args)));
-    case 'hover':
-      return text(JSON.stringify(await request('hover', args)));
-    case 'scroll':
-      return text(JSON.stringify(await request('scroll', args)));
+    case 'upload': {
+      const r = await request('upload', { ...args, files: resolveFiles(args.files || []) });
+      return text(`uploaded ${r.files.join(', ')} into ${r.input}`);
+    }
+    case 'key': {
+      const r = await request('key', args);
+      return text(`pressed ${r.sent}${extras(r)}`);
+    }
+    case 'hover': {
+      const r = await request('hover', args);
+      return text(`hovered ${r.desc || r.hovered}`);
+    }
+    case 'scroll': {
+      const r = await request('scroll', args);
+      return text(`scrolled to x=${r.scrollX}, y=${r.scrollY}`);
+    }
     case 'screenshot': {
       const r = await request('screenshot', args, 30000);
       const shot = saveShot(r.dataUrl);
@@ -635,10 +581,15 @@ async function runTool(name, args) {
     }
     case 'eval':
       return text(JSON.stringify((await request('eval', args)).value, null, 2));
-    case 'wait_for':
-      return text(JSON.stringify(await request('wait', args, (args.timeoutMs || 8000) + 5000)));
-    case 'highlight':
-      return text(JSON.stringify(await request('highlight', args)));
+    case 'wait_for': {
+      const r = await request('wait', args, (args.timeoutMs || 8000) + 5000);
+      const where = r.inField ? ' in a form field' : r.inShadow ? ' in shadow DOM' : '';
+      return text(`found ${r.found}${quoted(r.text || r.selector)}${where} after ${r.ms}ms`);
+    }
+    case 'highlight': {
+      const r = await request('highlight', args);
+      return text(`highlighted ${r.highlighted}`);
+    }
     default:
       return fail(`unknown tool: ${name}`);
   }

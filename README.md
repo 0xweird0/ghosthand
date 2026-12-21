@@ -183,19 +183,20 @@ details show.
 
 | Tool | What it does |
 |---|---|
-| `status` | Show the bridge and extension connection state |
+| `status` | Show the bridge and extension connection state and versions |
 | `tabs` | List, open, activate or close tabs |
 | `navigate` | Go to a URL and wait for it to load |
-| `snapshot` | Read the page as a text tree with refs (`mode`, `viewportOnly`) |
-| `click` | Glide the cursor to an element, or to `x`/`y` coordinates, and click |
+| `snapshot` | Read the page as a text tree with refs (`mode`, `viewportOnly`, `rects` for positions) |
+| `click` | Glide the cursor to an element, or to `x`/`y` coordinates, and click; says what it hit |
 | `drag` | Press, move and release: move pieces, drag sliders, draw on a canvas |
 | `type` | Fill a field, with optional submit |
+| `upload` | Put local files into a file input, as if picked in the file dialog |
 | `key` | Press a key or combo: `Enter`, `Control+a`, `Shift+Tab`, `F5`, … |
 | `hover` | Reveal menus and tooltips |
 | `scroll` | Scroll the page or an element |
 | `screenshot` | Capture the tab as an inline image and a saved file |
 | `eval` | Run JavaScript in the page |
-| `wait_for` | Wait for text or a selector |
+| `wait_for` | Wait for text (page or form fields) or a selector |
 | `highlight` | Point at an element without clicking |
 
 `click`, `drag`, `type`, `hover` and `scroll` accept `speed: "normal" | "fast" | "instant"`.

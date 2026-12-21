@@ -327,6 +327,7 @@ async function expandFrames(tabId, parentId, snap, args, budget, level) {
       snap.nodes += child.nodes;
       snap.truncated = snap.truncated || child.truncated;
       await expandFrames(tabId, f.frameId, child, args, budget, level + 1);
+      if (args.rects && child.text) child.text = await shiftRects(tabId, parentId, f.frameId, child.text);
       return { f, lines: child.text ? child.text.split('\n') : ['(empty frame)'] };
     } catch (e) {
       return { f, lines: [`(frame unavailable: ${errText(e)})`] };
@@ -341,6 +342,15 @@ async function expandFrames(tabId, parentId, snap, args, budget, level) {
     lines.splice(f.line + 1, 0, ...sub.map((l) => pad + l));
   }
   snap.text = lines.join('\n');
+}
+
+// Frame snapshots measure in their own viewport; move every " @x,y wxh" tag
+// (always at the end of a line) by the frame's offset in its parent. Nested
+// frames were already shifted into this frame's coordinates by the recursion.
+async function shiftRects(tabId, parentId, frameId, text) {
+  const o = await callFrame(tabId, parentId, 'frameOffset', { frameId });
+  const dx = Math.round(o.x), dy = Math.round(o.y);
+  return text.replace(/ @(-?\d+),(-?\d+) (\d+x\d+)$/gm, (_, x, y, size) => ` @${+x + dx},${+y + dy} ${size}`);
 }
 
 // Top-left of a frame's content box in top-frame viewport coordinates.
@@ -465,11 +475,11 @@ async function ensureFront(tab) {
 async function clickAt(tabId, x, y, speed) {
   if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('click needs a ref, or x and y');
   const attaching = attachDebugger(tabId).catch(() => {});
-  await callFrame(tabId, 0, 'cursor', { x, y, glide: true, speed });
+  // One message: glide, ripple, and report what is under the point.
+  const { hit } = await callFrame(tabId, 0, 'cursor', { x, y, glide: true, ripple: true, hit: true, speed });
   await attaching;
-  await sendToFrame(tabId, 0, 'cursor', { x, y, ripple: true }).catch(() => {});
   await trustedClick(tabId, x, y);
-  return { clicked: `${Math.round(x)},${Math.round(y)}`, tag: 'point', trusted: true };
+  return { clicked: `${Math.round(x)},${Math.round(y)}`, hit, trusted: true };
 }
 
 // Distance between interpolated mouse moves. Each move is a CDP round trip
@@ -646,6 +656,50 @@ async function captureTab(tab, format, quality) {
   }
 }
 
+// ─────────────────────────────────────────────────────────── uploads ──
+// The content script tags the target <input type=file> with a one-off
+// attribute; CDP then finds it and sets the files, which fires the same
+// input/change events as the file picker.
+function findTagged(sel) {
+  // Runs in the page: light DOM, open shadow roots and same-origin frames.
+  const visit = (root) => {
+    const hit = root.querySelector(sel);
+    if (hit) return hit;
+    for (const el of root.querySelectorAll('*')) {
+      const inner = el.shadowRoot || (el.localName === 'iframe' || el.localName === 'frame' ? (() => {
+        try { return el.contentDocument; } catch (_) { return null; }
+      })() : null);
+      const found = inner && visit(inner);
+      if (found) return found;
+    }
+    return null;
+  };
+  return visit(document);
+}
+
+async function setFileInputFiles(tabId, nonce, files) {
+  const sel = `[data-gh-upload="${nonce}"]`;
+  const { result } = await cdp(tabId, 'Runtime.evaluate', { expression: `(${findTagged})(${JSON.stringify(sel)})` });
+  if (result && result.objectId) {
+    try {
+      await cdp(tabId, 'DOM.setFileInputFiles', { files, objectId: result.objectId });
+    } finally {
+      cdp(tabId, 'Runtime.releaseObject', { objectId: result.objectId }).catch(() => {});
+    }
+    return;
+  }
+  // Closed shadow roots are out of the page's reach; DOM.performSearch pierces them.
+  await cdp(tabId, 'DOM.getDocument', { depth: 0 });
+  const { searchId, resultCount } = await cdp(tabId, 'DOM.performSearch', { query: sel });
+  try {
+    if (!resultCount) throw new Error('file input not reachable (inside a cross-origin iframe?)');
+    const { nodeIds } = await cdp(tabId, 'DOM.getSearchResults', { searchId, fromIndex: 0, toIndex: 1 });
+    await cdp(tabId, 'DOM.setFileInputFiles', { files, nodeId: nodeIds[0] });
+  } finally {
+    cdp(tabId, 'DOM.discardSearchResults', { searchId }).catch(() => {});
+  }
+}
+
 // ──────────────────────────────────────────────────────────── commands ──
 async function runCommand(msg) {
   const { cmd, args = {} } = msg;
@@ -730,7 +784,7 @@ async function runCommand(msg) {
       await attaching;
       try {
         await trustedClick(tab.id, pt.x, pt.y);
-        return { ok: true, result: { clicked: args.ref, tag: pt.tag, trusted: true, broughtToFront: front } };
+        return { ok: true, result: { clicked: args.ref, desc: pt.desc, tag: pt.tag, trusted: true, broughtToFront: front } };
       } catch (e) {
         const r = await callFrame(tab.id, frameId, 'click', { ref: args.ref });
         return { ok: true, result: { clicked: args.ref, ...r, trusted: false, note: errText(e) } };
@@ -786,6 +840,21 @@ async function runCommand(msg) {
         const r = await callFrame(tab.id, frameId, 'type', args);
         return { ok: true, result: { ...base, ...r, trusted: false, note: errText(e) } };
       }
+    }
+
+    case 'upload': {
+      const tab = await resolveTab(args.tabId);
+      const files = Array.isArray(args.files) ? args.files : [];
+      if (!files.length) throw new Error('upload needs files');
+      const frameId = args.ref ? frameOf(args.ref) : 0;
+      const nonce = crypto.randomUUID();
+      const { input } = await callFrame(tab.id, frameId, 'markFileInput', { ref: args.ref, nonce });
+      try {
+        await setFileInputFiles(tab.id, nonce, files);
+      } finally {
+        sendToFrame(tab.id, frameId, 'unmarkFileInput', { nonce }).catch(() => {});
+      }
+      return { ok: true, result: { files: files.map((f) => f.split('/').pop()), input } };
     }
 
     case 'eval': {

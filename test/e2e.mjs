@@ -13,7 +13,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,6 +108,20 @@ function startFixture() {
           <button onclick="L('PARTIAL')" style="position:absolute;left:0;top:0;width:300px;height:40px">Half covered</button>
           <div style="position:absolute;left:0;top:0;width:150px;height:40px;background:rgba(0,0,255,.4)">sticky</div>
         </div>
+        <div id="icons">
+          <button onclick="L('ICON-TRASH')"><svg width="16" height="16"><use href="#icon-trash"></use></svg></button>
+          <button class="btn"><i class="fa fa-solid fa-bell"></i></button>
+          <button data-tooltip="Open settings"><svg width="16" height="16"><rect width="16" height="16"/></svg></button>
+          <button><img alt="Close dialog" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></button>
+          <button class="cc-button-component"><span class="cc-icon-glyph cc-button-icon"><svg width="16" height="16" data-glyph="message-envelope-fill"><rect width="16" height="16"/></svg></span></button>
+          <button class="cc-button-component navigation-friends-icon"><span class="cc-button-icon"><svg width="16" height="16"><rect width="16" height="16"/></svg></span></button>
+        </div>
+        <label for="up">Choose files</label>
+        <input type="file" id="up" multiple style="display:none"
+          onchange="L('FILES:' + [...this.files].map((f) => f.name + '=' + f.size).join(','))">
+        <closed-upload></closed-upload>
+        <input id="late-field" placeholder="late field">
+        <script>setTimeout(() => { document.getElementById('late-field').value = 'Field value ready'; }, 500);</script>
         <a href="/landing">Go landing</a>
         <script>
           customElements.define('open-widget', class extends HTMLElement { connectedCallback() {
@@ -116,6 +130,11 @@ function startFixture() {
               '<iframe title="shadow frame" src="/frame?n=shadow" style="width:320px;height:90px"></iframe>';
             r.querySelector('button').onclick = () => L('SHADOW');
             setTimeout(() => { r.getElementById('late').textContent = 'Late shadow text'; }, 600);
+          } });
+          customElements.define('closed-upload', class extends HTMLElement { connectedCallback() {
+            const r = this.attachShadow({ mode: 'closed' });
+            r.innerHTML = '<input type="file" aria-label="Closed upload">';
+            r.querySelector('input').onchange = (e) => L('CLOSED-FILES:' + [...e.target.files].map((f) => f.name).join(','));
           } });
           customElements.define('closed-widget', class extends HTMLElement { connectedCallback() {
             const r = this.attachShadow({ mode: 'closed' });
@@ -173,6 +192,8 @@ function check(name, ok, detail = '') {
   if (!ok) failures++;
   if (!opt.json) console.log(`${ok ? '✓' : '✗'} ${name}${detail ? `  — ${detail}` : ''}`);
 }
+const tabIdOf = (s) => Number(/opened tab (\d+)/.exec(s)[1]);
+const isTrustedKey = (r) => !r.isError && /^pressed /.test(r.text) && !/synthetic/.test(r.text);
 const refOf = (snap, re) => {
   const line = snap.split('\n').find((l) => re.test(l));
   const m = line && /\[([\d:]+)\]/.exec(line);
@@ -232,7 +253,7 @@ try {
 
   // open fixture
   const nt = await a.call('tabs', { action: 'new', url: `${BASE}/` });
-  check('tabs.new loads fixture', /tabId/.test(nt.text), `${nt.ms.toFixed(0)}ms`);
+  check('tabs.new loads fixture', /^opened tab \d+/.test(nt.text), `${nt.ms.toFixed(0)}ms`);
   bench.tabsNewMs = nt.ms;
 
   // snapshots
@@ -275,9 +296,9 @@ try {
   const k3 = await a.call('key', { keys: 'Shift+Tab' });
   await a.call('click', { ref: q }); // refocus input
   const keysSeen = await a.call('eval', { expression: 'document.getElementById("keys").textContent' });
-  check('trusted Control+a', /C-a/.test(keysSeen.text) && /"trusted":true/.test(k1.text), keysSeen.text.trim());
-  check('trusted ArrowDown', /ArrowDown/.test(keysSeen.text) && /"trusted":true/.test(k2.text));
-  check('trusted Shift+Tab', /S-Tab/.test(keysSeen.text) && /"trusted":true/.test(k3.text));
+  check('trusted Control+a', /C-a/.test(keysSeen.text) && isTrustedKey(k1), keysSeen.text.trim());
+  check('trusted ArrowDown', /ArrowDown/.test(keysSeen.text) && isTrustedKey(k2));
+  check('trusted Shift+Tab', /S-Tab/.test(keysSeen.text) && isTrustedKey(k3));
   const bad = await a.call('key', { keys: 'Hyper+q' });
   check('unknown key errors instead of guessing', bad.isError);
 
@@ -295,8 +316,8 @@ try {
   }
 
   // hidden tab: no glide stall, no requestAnimationFrame hang on scroll-into-view
-  const fixtureTab = Number(/"tabId":(\d+)/.exec(nt.text)[1]);
-  const coverTab = Number(/"tabId":(\d+)/.exec((await a.call('tabs', { action: 'new', url: 'about:blank' })).text)[1]);
+  const fixtureTab = tabIdOf(nt.text);
+  const coverTab = tabIdOf((await a.call('tabs', { action: 'new', url: 'about:blank' })).text);
   const hiddenState = await a.call('eval', { expression: 'document.visibilityState', tabId: fixtureTab });
   const hc = await a.call('click', { ref: refOf(full.text, /button "Add 140"/), tabId: fixtureTab });
   bench.clickHiddenTabMs = hc.ms;
@@ -314,6 +335,7 @@ try {
   const pc = await a.call('click', { x: box.left + 50, y: box.top + 40, speed: 'fast' });
   const [hit] = await pageValue('__pad.clicks');
   check('click at x,y', !pc.isError && hit && Math.abs(hit[0] - 50) <= 1 && Math.abs(hit[1] - 40) <= 1, pc.text);
+  check('click at x,y names the element hit', /→ \[\d+\] generic <div>/.test(pc.text), pc.text);
 
   check('drag without points errors', (await a.call('drag', {})).isError);
 
@@ -395,6 +417,55 @@ try {
   const part = await a.call('click', { ref: refOf(fs.text, /button "Half covered"/), speed: 'fast' });
   check('half-covered target clicked on its free side', !part.isError && await logHas('PARTIAL'));
 
+  // icon-only buttons get names from sprite ids, icon classes, tooltips, img alt
+  check('icon names: svg sprite', /button "trash"/.test(fs.text));
+  check('icon names: icon class', /button "bell"/.test(fs.text));
+  check('icon names: tooltip attribute', /button "Open settings"/.test(fs.text));
+  check('icon names: img alt', /button "Close dialog"/.test(fs.text));
+  check('icon names: glyph attribute beats wrapper class', /button "message envelope"/.test(fs.text) && !/"cc button"/.test(fs.text));
+  check('icon names: *-icon class', /button "navigation friends"/.test(fs.text));
+
+  // rects: center + size, shifted into top-frame coordinates for frame nodes
+  const rs = await a.call('snapshot', { rects: true });
+  bench.snapshotRectsMs = rs.ms;
+  const rectOf = (re) => { const m = / @(-?\d+),(-?\d+) (\d+)x(\d+)$/.exec(rs.text.split('\n').find((l) => re.test(l)) || ''); return m && m.slice(1).map(Number); };
+  const trashRect = rectOf(/button "trash"/);
+  const trashTrue = await pageValue('(() => { const r = document.querySelector("#icons button").getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()');
+  check('rects: node center matches the page', trashRect && Math.abs(trashRect[0] - trashTrue[0]) <= 1 && Math.abs(trashRect[1] - trashTrue[1]) <= 1,
+    `${trashRect} vs ${trashTrue}, ${rs.ms.toFixed(0)}ms`);
+  const frameBtn = rectOf(/button "Frame same button"/);
+  const frameBox = await pageValue('(() => { const r = document.querySelector("iframe").getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })()');
+  check('rects: frame nodes in top-frame coordinates', frameBtn && frameBtn[0] > frameBox[0] && frameBtn[0] < frameBox[2] && frameBtn[1] > frameBox[1] && frameBtn[1] < frameBox[3],
+    `${frameBtn} inside ${frameBox.map(Math.round)}`);
+  const viaRect = await a.call('click', { x: trashRect[0], y: trashRect[1], speed: 'instant' });
+  check('click at a rect center hits that node', /→ \[\d+\] button "trash"/.test(viaRect.text) && await logHas('ICON-TRASH'), viaRect.text);
+
+  // upload: through a label, into a closed shadow root, and the no-ref rules
+  const fileA = join(HOME_DIR, 'notes.txt'); const fileB = join(HOME_DIR, 'data.bin');
+  writeFileSync(fileA, 'hello upload'); writeFileSync(fileB, Buffer.alloc(2048, 7));
+  const up = await a.call('upload', { ref: refOf(fs.text, /label "Choose files"/), files: [fileA, fileB] });
+  bench.uploadMs = up.ms;
+  check('upload through a label', !up.isError && await logHas('FILES:notes.txt=12,data.bin=2048'), `${up.text}, ${up.ms.toFixed(0)}ms`);
+  const upClosed = await a.call('upload', { ref: refOf(fs.text, /"Closed upload"/), files: [fileA] });
+  check('upload into a closed shadow root', !upClosed.isError && await logHas('CLOSED-FILES:notes.txt'), upClosed.text);
+  const upAmbiguous = await a.call('upload', { files: [fileA] });
+  check('upload without ref refuses when ambiguous', upAmbiguous.isError && /2 file inputs/.test(upAmbiguous.text), upAmbiguous.text);
+  const upMissing = await a.call('upload', { ref: refOf(fs.text, /label "Choose files"/), files: ['/no/such/file.txt'] });
+  check('upload of a missing file errors', upMissing.isError && /not a file/.test(upMissing.text), upMissing.text);
+
+  // wait_for: text that only exists as a form field's value
+  const wf = await a.call('wait_for', { text: 'Field value ready', timeoutMs: 3000 });
+  check('wait_for finds text in a form field', !wf.isError && /in a form field/.test(wf.text), wf.text);
+
+  // result wording
+  const hv = await a.call('hover', { ref: refOf(fs.text, /button "Half covered"/), speed: 'instant' });
+  check('hover result names the element', /^hovered \[\d+\] button "Half covered" <button>/.test(hv.text), hv.text);
+  const cr = await a.call('click', { ref: refOf(fs.text, /button "Half covered"/), speed: 'instant' });
+  check('ref click result names the element', /^clicked \[\d+\] button "Half covered" <button>/.test(cr.text), cr.text);
+  const st = await a.call('status');
+  check('status shows both versions, no mismatch', /bridge: v\d+\.\d+\.\d+/.test(st.text) && /extension: connected \(v/.test(st.text) && !/WARNING/.test(st.text),
+    st.text.split('\n').slice(0, 2).join(' | '));
+
   const nv = await a.call('click', { ref: refOf(fs.text, /link "Go landing"/), trusted: false, speed: 'fast' });
   await sleep(500);
   const where = await pageValue('location.pathname');
@@ -413,7 +484,7 @@ try {
   const tl = await a.call('tabs', { action: 'list' });
   const cur = /\* \[(\d+)\]/.exec(tl.text);
   const extra = await a.call('tabs', { action: 'new', url: `${BASE}/landing` });
-  const extraId = Number(/"tabId":(\d+)/.exec(extra.text)[1]);
+  const extraId = tabIdOf(extra.text);
   await b.call('tabs', { action: 'close', tabId: extraId }); // closed behind A's back
   const after = await a.call('snapshot');
   check('closed current tab falls back to active tab', !after.isError && /is gone/.test(after.text), cur ? '' : '');
