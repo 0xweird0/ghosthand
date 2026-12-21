@@ -5,7 +5,7 @@
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "WebSocket <-> MCP bridge for the Ghosthand browser extension",
+  "description": "MCP bridge for Ghosthand: drives Chrome (through the extension) and Firefox (over WebDriver BiDi)",
   "bin": { "ghosthand-bridge": "./server.mjs" },
   "scripts": {
     "start": "node server.mjs",

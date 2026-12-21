@@ -6,16 +6,17 @@
 
 **Give your AI agent eyes and a visible hand in your browser.**
 
-A Chromium extension plus a small local bridge, with Firefox support built into the bridge.
-Any agent that speaks MCP can read a page as compact text, then click, type, drag and draw
-on it with a cursor you can watch.
+Works in **Chrome** (through a small extension) and **Firefox** (built in, no extension),
+both through one local MCP bridge. Any agent that speaks MCP can read a page as compact
+text, then click, type, drag and draw on it with a cursor you can watch.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6.svg)](LICENSE)
-![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-0f172a.svg)
+![Chrome: Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-0f172a.svg)
+![Firefox: WebDriver BiDi](https://img.shields.io/badge/Firefox-WebDriver%20BiDi-ff7139.svg)
 ![MCP](https://img.shields.io/badge/MCP-stdio-d97757.svg)
 ![Local only](https://img.shields.io/badge/runs-100%25%20local-22c55e.svg)
 
-[Install](#install) · [Demos](#demos) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety-first)
+[Install](#install) · [Firefox](#firefox) · [Demos](#demos) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety-first)
 
 ![Claude Code with Claude Haiku plays six opening moves against a chess.com bot, reading the board and dragging pieces with a visible cursor](docs/demo-chess.gif)
 
@@ -30,10 +31,11 @@ A real Claude Code session. The terminal is redrawn from the session and idle ti
 |---|---|
 | 👀 **Readable pages** | The agent gets a short outline with element refs, like `[14] button "Sign In"`, instead of raw HTML. An interactive-only mode cuts it down further. |
 | 🖱️ **A cursor you can watch** | Every action glides a visible cursor to its target and rings it first, so you always see what the agent is doing. |
-| ✅ **Real, trusted input** | Clicks, keys and typing go through the DevTools protocol, so they work on canvas apps, React forms and sites that ignore fake events. |
+| ✅ **Real, trusted input** | Clicks, keys and typing go through the DevTools protocol in Chrome and WebDriver BiDi in Firefox, so they work on canvas apps, React forms and sites that ignore fake events. |
+| 🦊 **Chrome and Firefox** | One MCP server drives both at the same time. Firefox needs no extension: start it with remote control on and the bridge connects by itself. |
 | ✏️ **Drag and draw** | Drag pieces, sliders and items, or draw strokes on a canvas, with `drag`. Click anywhere by coordinates when there's no element to point at. |
 | 🧩 **Works with any MCP agent** | Claude Code, OpenCode, or any client that runs MCP servers over stdio. Several sessions can share one browser. |
-| 🔒 **Local only** | The extension talks only to a bridge on your machine, protected by a token. No account, no telemetry, no cloud. |
+| 🔒 **Local only** | Everything stays on your machine: the extension talks only to the local bridge, protected by a token, and Firefox only to 127.0.0.1. No account, no telemetry, no cloud. |
 | 🙈 **Masks secrets** | Password, one-time code and card fields are masked in page snapshots. |
 | 📸 **Screenshots and JS** | Capture the tab as an image, or run JavaScript in the page when the outline isn't enough. |
 
@@ -46,13 +48,16 @@ browser, and the `eval` tool runs any JavaScript in the page.
 - Web pages can contain text written to trick an agent (prompt injection). Watch what it
   does and require approval for sensitive actions in your agent.
 - Keep the bridge token private. Any local program that has it can send commands.
+- Firefox's remote-control port has no token: while Firefox runs with it on, any local
+  program can control that Firefox. Start it that way only when you need the agent.
 - Ghosthand itself sends nothing to a third party, but **your agent may send page content
   and screenshots to its model provider**.
 - Password, one-time code, card number and card security code fields are masked in
   snapshots when the page marks them up correctly. They are not protected from `eval`,
   and anything visible on screen can appear in screenshots.
 
-To stop it, disable the extension at `chrome://extensions` or stop the bridge.
+To stop it, disable the extension at `chrome://extensions`, quit the remote-controlled
+Firefox, or stop the bridge.
 
 ## Requirements
 
@@ -64,6 +69,8 @@ To stop it, disable the extension at `chrome://extensions` or stop the bridge.
 Developed on Linux. Other systems are untested.
 
 ## Install
+
+For Firefox, do step 1, then see [Firefox](#firefox) instead of steps 2 and 3.
 
 **1. Get the code and install the bridge**
 
@@ -264,18 +271,20 @@ Ghosthand is listed on [Glama](https://glama.ai/mcp/servers/0xweird0/ghosthand).
 - browse the server's tools and check its quality score
 - test the server online with the [MCP Inspector](https://glama.ai/mcp/inspector)
 
-The online test starts the bridge only. The tools need the browser extension, so they
-do their real work after you install it as described above.
+The online test starts the bridge only. The tools need a browser, so they do their real
+work after you install the extension or start Firefox as described above.
 
 [![Ghosthand MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/0xweird0/ghosthand/badges/card.svg)](https://glama.ai/mcp/servers/0xweird0/ghosthand)
 
 ## How it works
 
 ```
-agent ──MCP/stdio──> bridge ──ws://127.0.0.1:8765──> service worker ──> content script
-                                                                        ├─ snapshot()
-                                                                        ├─ cursor glide + click
-                                                                        └─ type / key / scroll
+agent ──MCP/stdio──> bridge ─┬─ ws://127.0.0.1:8765 ──> Chrome: service worker ──> content script
+                             │                                                     ├─ snapshot()
+                             │                                                     ├─ cursor glide + click
+                             │                                                     └─ type / key / scroll
+                             └─ WebDriver BiDi (127.0.0.1:9222) ──> Firefox: the same content script
+                                                                   in a private sandbox
 ```
 
 - **Reading:** the content script turns the visible DOM into a compact tree, shadow DOM
@@ -286,7 +295,7 @@ agent ──MCP/stdio──> bridge ──ws://127.0.0.1:8765──> service wor
   blocks the page.
 - **Firefox:** the bridge connects to Firefox over WebDriver BiDi and injects the same
   content script into a private sandbox in every frame; input goes through BiDi input actions.
-- **Input:** sent through `chrome.debugger`. If the debugger can't attach, Ghosthand falls
+- **Input:** sent through `chrome.debugger` in Chrome. If the debugger can't attach, Ghosthand falls
   back to synthetic DOM events and reports `trusted: false`. Before a trusted click it
   checks what is actually on top at that point: if a banner or modal covers the target,
   it errors and names the covering element's ref instead of clicking the wrong thing.
@@ -297,10 +306,11 @@ independent implementation with no code copied, and it is not affiliated with An
 ## Limits
 
 - Refs belong to one page load. Take a new snapshot after navigating.
-- Chrome holds back trusted mouse input for background tabs, so a click or drag brings
-  its tab to the front first, as a screenshot does. Reading, typing and keys work in the
-  background.
-- Browser pages such as `chrome://` and the Chrome Web Store can't be read or controlled.
+- Chrome and Firefox both hold back trusted mouse input for background tabs, so a click
+  or drag brings its tab to the front first. Reading, typing and keys work in the
+  background. Screenshots do too in Firefox; in Chrome they bring the tab forward.
+- Browser pages such as `chrome://`, `about:` and the browsers' add-on stores can't be
+  read or controlled.
 - Screenshots are saved in the system temp folder under `ghosthand/shots` (newest 40, up to 6 hours).
 - Several agent sessions can share one browser. The first bridge owns the port and the
   others relay through it.
@@ -313,6 +323,12 @@ independent implementation with no code copied, and it is not affiliated with An
 | Waiting for the bridge | Start your agent, or run `node server.mjs` in `bridge/` |
 | Bridge rejected the token | Run `node server.mjs --print-token` and paste it again |
 | Another copy is already connected | Disable the duplicate extension or close the other browser |
+
+| `status` says (Firefox) | Try |
+|---|---|
+| firefox: not running | Quit Firefox and start it with `tools/firefox.sh` |
+| another WebDriver client already controls this Firefox | Close other automation tools (Selenium, Puppeteer, Playwright), then restart Firefox |
+| Pages don't load (proxy error) | Firefox uses your system proxy; check it, or set a direct connection in that profile |
 
 ## Development
 
