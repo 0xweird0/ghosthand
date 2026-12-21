@@ -176,16 +176,201 @@ async function ensureInjected(tabId, frameId = 0) {
   } catch (_) { /* already there, or restricted page */ }
 }
 
+// No content script in that frame yet: inject it and send again.
+const NO_RECEIVER = /receiving end does not exist|could not establish connection/i;
+// The page went away (navigation, reload) while the command was running.
+const CHANNEL_CLOSED = /message (port|channel) closed|back\/forward cache/i;
+// Commands whose job may legitimately end in a navigation (a link click, Enter
+// in a search box): the page unloading before it can answer means it worked.
+const NAV_ENDS_OK = new Set(['click', 'type', 'key']);
+
 async function sendToFrame(tabId, frameId, cmd, args) {
   const speed = (args && args.speed) || cursorSpeed;
   const message = { __gc: true, cmd, args, frameId, speed };
+  const send = () => chrome.tabs.sendMessage(tabId, message, { frameId });
   try {
-    return await chrome.tabs.sendMessage(tabId, message, { frameId });
+    try {
+      return await send();
+    } catch (e) {
+      // Only retry when the message never arrived. Retrying anything else
+      // would run the command a second time.
+      if (!NO_RECEIVER.test(errText(e))) throw e;
+      await ensureInjected(tabId, frameId); // resolves after the script has run
+      return await send();
+    }
   } catch (e) {
-    await ensureInjected(tabId, frameId);
-    await sleep(120);
-    return chrome.tabs.sendMessage(tabId, message, { frameId });
+    if (!CHANNEL_CLOSED.test(errText(e))) throw e;
+    if (NAV_ENDS_OK.has(cmd)) return { ok: true, result: { navigated: true } };
+    throw new Error(`the page navigated during ${cmd} — take a new snapshot`);
   }
+}
+
+function withTimeout(promise, ms, what) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms}ms`)), ms); })
+  ]).finally(() => clearTimeout(timer));
+}
+
+// ─────────────────────────────────────────────────────────── frames ──
+// Parent of every child frame seen in a snapshot, per tab, so a ref like
+// "123:4" can be mapped back to top-frame coordinates.
+const frameParents = new Map(); // tabId -> Map(frameId -> parentFrameId)
+chrome.tabs.onRemoved.addListener((tabId) => frameParents.delete(tabId));
+
+const MAX_FRAME_DEPTH = 4;
+const FRAME_TIMEOUT_MS = 2500;
+
+// Snapshot the top frame, then every iframe it lists, recursively, and splice
+// each frame's lines in under its iframe line.
+function parentsOf(tabId) {
+  let parents = frameParents.get(tabId);
+  if (!parents) frameParents.set(tabId, (parents = new Map()));
+  return parents;
+}
+
+// Runs in every frame: the frame's index path from the top window, e.g. [1, 0]
+// = first child of the top's second frame. Cross-origin safe: only
+// parent/frames/length and WindowProxy identity are used. null when the frame
+// is not in its parent's window.frames (an iframe inside shadow DOM).
+function framePath() {
+  const path = [];
+  for (let w = window; w !== w.parent; w = w.parent) {
+    const p = w.parent;
+    let idx = -1;
+    for (let i = 0; i < p.frames.length; i++) if (p.frames[i] === w) { idx = i; break; }
+    if (idx < 0) return null;
+    path.unshift(idx);
+  }
+  return path;
+}
+
+// Map every child frame to its parent frame and to its <iframe> element there.
+// One executeScript over all frames yields each frame's id and index path;
+// each parent then resolves window.frames[index] to an element. Nothing is
+// posted to the pages, so their own message listeners see nothing.
+async function linkFrames(tabId) {
+  const found = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: framePath }).catch(() => []);
+  const parents = parentsOf(tabId);
+  const byPath = new Map();
+  for (const r of found) if (Array.isArray(r.result)) byPath.set(r.result.join('/'), r.frameId);
+
+  const perParent = new Map(); // parentFrameId -> { index: childFrameId }
+  const unplaced = [];
+  for (const r of found) {
+    if (r.frameId === 0) continue;
+    const path = r.result;
+    const parentId = Array.isArray(path) && path.length ? byPath.get(path.slice(0, -1).join('/')) : undefined;
+    if (parentId == null) { unplaced.push(r.frameId); continue; }
+    parents.set(r.frameId, parentId);
+    if (!perParent.has(parentId)) perParent.set(parentId, {});
+    perParent.get(parentId)[path[path.length - 1]] = r.frameId;
+  }
+  await Promise.all([...perParent].map(([parentId, byIndex]) =>
+    callFrame(tabId, parentId, 'linkFrames', { byIndex }).catch(() => {})));
+  if (unplaced.length) await announceFrames(tabId, unplaced);
+}
+
+// Fallback for frames missing from window.frames (iframes in shadow DOM): the
+// frame posts its id to its parent window, the parent matches event.source to
+// an iframe element and reports back with a 'frame-link' message, whose sender
+// is the parent frame. The page can see this message, so it is only used here.
+const linkWaiters = new Map(); // `${nonce}:${childFrameId}` -> resolve(parentFrameId)
+const LINK_TIMEOUT_MS = 800;
+
+async function announceFrames(tabId, ids) {
+  const nonce = crypto.randomUUID();
+  const parents = parentsOf(tabId);
+  await Promise.all(ids.map((id) => new Promise((resolve) => {
+    const key = `${nonce}:${id}`;
+    const done = () => { clearTimeout(timer); linkWaiters.delete(key); resolve(); };
+    const timer = setTimeout(done, LINK_TIMEOUT_MS);
+    linkWaiters.set(key, (parentId) => { parents.set(id, parentId); done(); });
+    sendToFrame(tabId, id, 'announce', { nonce }).catch(done);
+  })));
+}
+
+// Fill in frameIds the snapshot could not know yet (frames that have not
+// introduced themselves). Linking runs at most once per snapshot call.
+async function resolveFrameIds(tabId, snapFrameId, snap, ctx) {
+  const unknown = snap.frames.filter((f) => f.frameId < 0);
+  if (!unknown.length) return;
+  if (!ctx.linked) { ctx.linked = true; await linkFrames(tabId); }
+  const ids = await callFrame(tabId, snapFrameId, 'frameIdsFor', { refs: unknown.map((f) => f.ref) });
+  for (const f of unknown) f.frameId = ids[f.ref] ?? -1;
+}
+
+async function snapshotTab(tabId, args) {
+  const root = await callFrame(tabId, 0, 'snapshot', args);
+  const ctx = { left: (args.maxNodes || 1200) - root.nodes, linked: false };
+  await expandFrames(tabId, 0, root, args, ctx, 1);
+  delete root.frames;
+  return root;
+}
+
+async function expandFrames(tabId, parentId, snap, args, budget, level) {
+  if (!snap.frames || !snap.frames.length) return;
+  await resolveFrameIds(tabId, parentId, snap, budget);
+  const parents = parentsOf(tabId);
+  const interactive = args.mode === 'interactive';
+
+  const children = await Promise.all(snap.frames.map(async (f) => {
+    if (f.frameId < 0) return { f, lines: ['(frame unavailable: no content script there — sandboxed or restricted page)'] };
+    parents.set(f.frameId, parentId);
+    if (level > MAX_FRAME_DEPTH) return { f, lines: ['(nested too deep — not expanded)'] };
+    if (budget.left <= 0) { snap.truncated = true; return { f, lines: ['(not expanded — node budget used up)'] }; }
+    try {
+      const child = await withTimeout(
+        callFrame(tabId, f.frameId, 'snapshot', { ...args, maxNodes: budget.left }), FRAME_TIMEOUT_MS, 'frame snapshot');
+      budget.left -= child.nodes;
+      snap.nodes += child.nodes;
+      snap.truncated = snap.truncated || child.truncated;
+      await expandFrames(tabId, f.frameId, child, args, budget, level + 1);
+      return { f, lines: child.text ? child.text.split('\n') : ['(empty frame)'] };
+    } catch (e) {
+      return { f, lines: [`(frame unavailable: ${errText(e)})`] };
+    }
+  }));
+
+  // Splice bottom-up so earlier line numbers stay valid.
+  const lines = snap.text.split('\n');
+  children.sort((a, b) => b.f.line - a.f.line);
+  for (const { f, lines: sub } of children) {
+    const pad = interactive ? '' : ' '.repeat(f.depth + 1);
+    lines.splice(f.line + 1, 0, ...sub.map((l) => pad + l));
+  }
+  snap.text = lines.join('\n');
+}
+
+// Top-left of a frame's content box in top-frame viewport coordinates.
+async function frameOffset(tabId, frameId) {
+  const parents = frameParents.get(tabId);
+  let x = 0, y = 0;
+  for (let id = frameId, hops = 0; id !== 0; hops++) {
+    const parent = parents && parents.get(id);
+    if (parent == null || hops > MAX_FRAME_DEPTH + 2) throw new Error(`unknown frame ${frameId} — take a new snapshot`);
+    const o = await callFrame(tabId, parent, 'frameOffset', { frameId: id });
+    x += o.x; y += o.y;
+    id = parent;
+  }
+  return [x, y];
+}
+
+// Scroll a ref into view, check nothing covers it, and glide the cursor to
+// it. Returns the click point in top-frame viewport coordinates. Elements in
+// child frames get their cursor drawn in the top frame, where it is visible.
+async function approachRef(tabId, ref, { label, ripple, speed }) {
+  const frameId = frameOf(ref);
+  if (frameId === 0) return callFrame(tabId, 0, 'approach', { ref, label, ripple, speed });
+  const pt = await callFrame(tabId, frameId, 'approach', { ref, noGlide: true });
+  const [ox, oy] = await frameOffset(tabId, frameId);
+  const x = pt.x + ox, y = pt.y + oy;
+  await callFrame(tabId, 0, 'cursor', {
+    x, y, glide: true, speed, ripple, label,
+    box: { left: pt.left + ox, top: pt.top + oy, width: pt.w, height: pt.h }
+  });
+  return { ...pt, x, y };
 }
 
 async function callFrame(tabId, frameId, cmd, args) {
@@ -259,6 +444,23 @@ async function trustedClick(tabId, x, y) {
   await mouseEvent(tabId, 'mouseReleased', x, y);
 }
 
+// Chrome holds back CDP mouse events for a tab that is not being drawn (about
+// 5s per click in a background tab), so bring the tab to the front first, as
+// screenshot does. Returns true if it had to.
+async function ensureFront(tab) {
+  const state = async () => {
+    const r = await sendToFrame(tab.id, 0, 'visibility', {}).catch(() => null);
+    return r && r.ok ? r.result : 'unknown';
+  };
+  if ((await state()) !== 'hidden') return false;
+  await chrome.tabs.update(tab.id, { active: true });
+  for (let i = 0; i < 20 && (await state()) === 'hidden'; i++) {
+    if (i === 4) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {}); // minimized window
+    await sleep(25);
+  }
+  return true;
+}
+
 // Click at viewport coordinates, for targets without a ref (canvas, boards, maps).
 async function clickAt(tabId, x, y, speed) {
   if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('click needs a ref, or x and y');
@@ -270,7 +472,9 @@ async function clickAt(tabId, x, y, speed) {
   return { clicked: `${Math.round(x)},${Math.round(y)}`, tag: 'point', trusted: true };
 }
 
-const DRAG_STEP_PX = 5;          // distance between interpolated mouse moves
+// Distance between interpolated mouse moves. Each move is a CDP round trip
+// (~15ms on a visible tab), so faster speeds take bigger steps.
+const DRAG_STEP_PX = { instant: 16, fast: 9, normal: 5 };
 const DRAG_MAX_POINTS = 20000;   // guard against runaway paths
 const DRAG_PAUSE_MS = { instant: 0, fast: 2, normal: 7 };
 
@@ -286,6 +490,7 @@ function dragStrokes(args) {
 // Points are viewport coordinates plus `offset`.
 async function trustedDrag(tabId, strokes, { offset = [0, 0], speed }) {
   const pause = DRAG_PAUSE_MS[speed] ?? DRAG_PAUSE_MS.normal;
+  const step = DRAG_STEP_PX[speed] ?? DRAG_STEP_PX.normal;
   const attaching = attachDebugger(tabId).catch(() => {});
   let points = 0;
   for (const stroke of strokes) {
@@ -303,7 +508,7 @@ async function trustedDrag(tabId, strokes, { offset = [0, 0], speed }) {
 
     let [px, py] = pts[0];
     for (const [x, y] of pts.slice(1)) {
-      const steps = Math.max(1, Math.ceil(Math.hypot(x - px, y - py) / DRAG_STEP_PX));
+      const steps = Math.max(1, Math.ceil(Math.hypot(x - px, y - py) / step));
       for (let i = 1; i <= steps; i++) {
         if (++points > DRAG_MAX_POINTS) throw new Error('drag path too long');
         const ix = px + ((x - px) * i) / steps;
@@ -420,6 +625,27 @@ async function cdpEval(tabId, expression) {
   return r.result ? r.result.value : null;
 }
 
+// captureVisibleTab is the fastest path (about 2-4x faster than CDP) but
+// Chrome allows only 2 calls per second. Past that, capture through CDP,
+// which has no quota; if CDP also fails, wait out the quota and retry once.
+const QUOTA = /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/;
+
+async function captureTab(tab, format, quality) {
+  try {
+    return await chrome.tabs.captureVisibleTab(tab.windowId, { format, quality });
+  } catch (e) {
+    if (!QUOTA.test(errText(e))) throw e;
+  }
+  try {
+    const params = format === 'png' ? { format } : { format, quality };
+    const r = await withTimeout(cdp(tab.id, 'Page.captureScreenshot', params), 3000, 'CDP screenshot');
+    return `data:image/${format};base64,${r.data}`;
+  } catch (_) {
+    await sleep(550);
+    return chrome.tabs.captureVisibleTab(tab.windowId, { format, quality });
+  }
+}
+
 // ──────────────────────────────────────────────────────────── commands ──
 async function runCommand(msg) {
   const { cmd, args = {} } = msg;
@@ -477,50 +703,55 @@ async function runCommand(msg) {
       const tab = await resolveTab(args.tabId);
       if (!tab.active) await chrome.tabs.update(tab.id, { active: true });
       const format = args.format === 'png' ? 'png' : 'jpeg';
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-        format,
-        quality: args.quality || 70
-      });
-      return { ok: true, result: { dataUrl, url: tab.url, title: tab.title } };
+      const quality = args.quality || 70;
+      return { ok: true, result: { dataUrl: await captureTab(tab, format, quality), url: tab.url, title: tab.title } };
+    }
+
+    case 'snapshot': {
+      const tab = await resolveTab(args.tabId);
+      return { ok: true, result: await snapshotTab(tab.id, args) };
     }
 
     // ── trusted input via CDP, with synthetic fallback ──
     case 'click': {
       const tab = await resolveTab(args.tabId);
+      const front = args.trusted === false ? false : await ensureFront(tab);
       if (args.ref == null) {
-        return { ok: true, result: await clickAt(tab.id, Number(args.x), Number(args.y), args.speed) };
+        return { ok: true, result: { ...(await clickAt(tab.id, Number(args.x), Number(args.y), args.speed)), broughtToFront: front } };
       }
       const frameId = frameOf(args.ref);
       if (args.trusted === false) {
         const r = await callFrame(tab.id, frameId, 'click', { ref: args.ref, speed: args.speed });
-        return { ok: true, result: { ...r, trusted: false } };
+        return { ok: true, result: { clicked: args.ref, ...r, trusted: false } };
       }
       // Attach the debugger while the cursor glides instead of after.
       const attaching = attachDebugger(tab.id).catch(() => {});
-      const pt = await callFrame(tab.id, frameId, 'approach', { ref: args.ref, label: 'click', ripple: true, speed: args.speed });
+      const pt = await approachRef(tab.id, args.ref, { label: 'click', ripple: true, speed: args.speed });
       await attaching;
       try {
         await trustedClick(tab.id, pt.x, pt.y);
-        return { ok: true, result: { clicked: args.ref, tag: pt.tag, trusted: true } };
+        return { ok: true, result: { clicked: args.ref, tag: pt.tag, trusted: true, broughtToFront: front } };
       } catch (e) {
         const r = await callFrame(tab.id, frameId, 'click', { ref: args.ref });
-        return { ok: true, result: { ...r, trusted: false, note: errText(e) } };
+        return { ok: true, result: { clicked: args.ref, ...r, trusted: false, note: errText(e) } };
       }
     }
 
     case 'drag': {
       const tab = await resolveTab(args.tabId);
       const strokes = dragStrokes(args);
+      const front = await ensureFront(tab);
       let offset = [0, 0];
       if (args.ref) {
-        // Points are relative to the element's top-left corner. Input is sent in
-        // main-frame coordinates, so the element must be in the main frame.
-        if (frameOf(args.ref) !== 0) throw new Error('drag with ref only works in the main frame; pass viewport coordinates instead');
-        const r = await callFrame(tab.id, 0, 'rect', { ref: args.ref });
-        offset = [r.x - r.w / 2, r.y - r.h / 2];
+        // Points are relative to the element's top-left corner; input is sent
+        // in top-frame coordinates, so add the frame's offset for frame refs.
+        const fid = frameOf(args.ref);
+        const r = await callFrame(tab.id, fid, 'rect', { ref: args.ref });
+        const [ox, oy] = fid === 0 ? [0, 0] : await frameOffset(tab.id, fid);
+        offset = [r.left + ox, r.top + oy];
       }
       const result = await trustedDrag(tab.id, strokes, { offset, speed: args.speed || cursorSpeed });
-      return { ok: true, result };
+      return { ok: true, result: { ...result, broughtToFront: front } };
     }
 
     case 'type': {
@@ -529,22 +760,31 @@ async function runCommand(msg) {
 
       let tag = null;
       const attaching = args.trusted === false ? null : attachDebugger(tab.id).catch(() => {});
-      if (args.ref) {
+      if (args.ref && frameId !== 0 && args.trusted !== false) {
+        // Keyboard input goes to the focused frame, and el.focus() inside a
+        // child frame does not move page focus into it. Click the field first.
+        await ensureFront(tab);
+        const pt = await approachRef(tab.id, args.ref, { label: 'type', speed: args.speed });
+        await attaching;
+        await trustedClick(tab.id, pt.x, pt.y);
+        tag = (await callFrame(tab.id, frameId, 'focus', { ref: args.ref, clear: args.clear !== false, noGlide: true })).tag;
+      } else if (args.ref) {
         const f = await callFrame(tab.id, frameId, 'focus', { ref: args.ref, clear: args.clear !== false, label: 'type', speed: args.speed });
         tag = f.tag;
       }
+      const base = { typed: (args.text || '').length, into: tag, submit: !!args.submit };
       if (args.trusted === false) {
         const r = await callFrame(tab.id, frameId, 'type', args);
-        return { ok: true, result: { ...r, trusted: false } };
+        return { ok: true, result: { ...base, ...r, trusted: false } };
       }
       await attaching;
       try {
         await cdp(tab.id, 'Input.insertText', { text: args.text ?? '' });
         if (args.submit) await trustedKey(tab.id, 'Enter');
-        return { ok: true, result: { typed: (args.text || '').length, into: tag, trusted: true, submit: !!args.submit } };
+        return { ok: true, result: { ...base, trusted: true } };
       } catch (e) {
         const r = await callFrame(tab.id, frameId, 'type', args);
-        return { ok: true, result: { ...r, trusted: false, note: errText(e) } };
+        return { ok: true, result: { ...base, ...r, trusted: false, note: errText(e) } };
       }
     }
 
@@ -664,6 +904,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
     });
     return true;
+  }
+  if (msg && msg.__gc === 'frame-link') {
+    const waiter = linkWaiters.get(`${msg.nonce}:${msg.child}`);
+    if (waiter && sender.tab && sender.frameId != null) waiter(sender.frameId);
+    return;
   }
   if (msg && msg.__gc === 'reconnect') {
     (async () => {

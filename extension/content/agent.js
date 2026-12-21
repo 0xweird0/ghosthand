@@ -49,6 +49,7 @@
     frameId: 0,
     counter: 1,
     byRef: new Map(),     // ref -> WeakRef<Element>
+    frameIds: new WeakMap(), // <iframe> element -> its frameId, once it announced itself
     refOf: new WeakMap(), // Element -> ref
     host: null,
     shadow: null,
@@ -58,6 +59,65 @@
   };
 
   // ──────────────────────────────────────────────────────── small utils ──
+  // ──────────────────────────────────────────────────────── shadow DOM ──
+  // Content scripts may open closed roots too (chrome.dom). Only custom
+  // elements are asked, since that is where closed roots live in practice.
+  const openOrClosed = typeof chrome !== 'undefined' && chrome.dom && chrome.dom.openOrClosedShadowRoot
+    ? (el) => { try { return chrome.dom.openOrClosedShadowRoot(el); } catch (_) { return null; } }
+    : () => null;
+
+  function shadowOf(el) {
+    return el.shadowRoot || (el.localName.includes('-') ? openOrClosed(el) : null);
+  }
+
+  // Children in rendered (flat-tree) order: a host shows its shadow tree, a
+  // <slot> shows what is assigned to it (or its fallback content).
+  function kids(el) {
+    if (el.localName === 'slot') {
+      const assigned = el.assignedElements({ flatten: true });
+      if (assigned.length) return assigned;
+    }
+    const sr = shadowOf(el);
+    return sr ? sr.children : el.children;
+  }
+
+  // a contains b, crossing shadow boundaries.
+  function composedContains(a, b) {
+    for (let n = b; n; n = n.parentNode || n.host) if (n === a) return true;
+    return false;
+  }
+
+  function deepElementFromPoint(x, y) {
+    let el = document.elementFromPoint(x, y);
+    for (let i = 0; el && i < 32; i++) {
+      const sr = shadowOf(el);
+      const inner = sr && sr.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  }
+
+  function deepActiveElement() {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  }
+
+  // Every shadow root in the document, nested ones included.
+  function allShadowRoots() {
+    const out = [];
+    const visit = (root) => {
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) {
+        const sr = shadowOf(n);
+        if (sr) { out.push(sr); visit(sr); }
+      }
+    };
+    visit(document.documentElement);
+    return out;
+  }
+
   const clean = (s) => String(s == null ? '' : s).replace(/[\s\u0000-\u001f\u0085]+/g, ' ').trim();
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const esc = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -113,7 +173,7 @@
     if (l) return clean(l.textContent);
     const id = el.getAttribute('id');
     if (id) {
-      const f = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+      const f = el.getRootNode().querySelector(`label[for="${CSS.escape(id)}"]`);
       if (f) return clean(f.textContent);
     }
     return '';
@@ -152,8 +212,9 @@
 
     const lb = el.getAttribute('aria-labelledby');
     if (lb) {
+      const root = el.getRootNode();
       const t = lb.split(/\s+/)
-        .map((id) => document.getElementById(id))
+        .map((id) => root.getElementById(id))
         .filter(Boolean)
         .map((n) => n.textContent)
         .join(' ');
@@ -203,7 +264,7 @@
     if (el.getAttribute('aria-expanded')) out.push('expanded=' + el.getAttribute('aria-expanded'));
     if (el.getAttribute('aria-selected') === 'true') out.push('selected');
     if (el.getAttribute('aria-pressed') === 'true') out.push('pressed');
-    if (el === document.activeElement) out.push('focused');
+    if (el === S.active) out.push('focused');
     if (el.required || el.getAttribute('aria-required') === 'true') out.push('required');
     if (el.readOnly) out.push('readonly');
     if (role === 'link') {
@@ -246,11 +307,13 @@
     const interactiveOnly = opts.mode === 'interactive';
     const viewportOnly = !!opts.viewportOnly;
     const lines = [];
+    const frames = []; // iframes found, for the SW to expand: { ref, frameId, line, depth }
     let count = 0;
     let truncated = false;
+    S.active = deepActiveElement();
 
     function walkChildren(el, depth) {
-      for (const c of el.children) {
+      for (const c of kids(el)) {
         if (count >= maxNodes) { truncated = true; return; }
         walk(c, depth);
       }
@@ -265,7 +328,8 @@
       if (vis === 'pass') return walkChildren(el, depth);
       if (viewportOnly && !inViewport(el)) return;
 
-      const role = roleOf(el);
+      const isFrame = el.tagName === 'IFRAME' || el.tagName === 'FRAME';
+      const role = isFrame ? 'iframe' : roleOf(el);
       const interactive = INTERACTIVE.has(role);
 
       // Interactive mode: only actionable nodes + headings/dialogs, unnamed
@@ -289,7 +353,12 @@
       lines.push(line);
       count++;
 
-      if (role === 'iframe') return;
+      if (isFrame) {
+        // The SW snapshots the frame itself and splices it in under this line.
+        // frameId is -1 until the frame has introduced itself (see 'announce').
+        frames.push({ ref, frameId: S.frameIds.get(el) ?? -1, line: lines.length - 1, depth });
+        return;
+      }
       if (leaf) return;
       walkChildren(el, depth + 1);
     }
@@ -299,6 +368,7 @@
     return {
       text: lines.join('\n'),
       nodes: count,
+      frames,
       truncated,
       ms: Math.round(performance.now() - t0),
       url: location.href,
@@ -426,7 +496,10 @@
       });
     }
 
-    const reduce = S.speed === 'instant' || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Hidden tabs barely run animations, so a glide there could stall the
+    // click for seconds. Nobody can see it anyway: jump.
+    const reduce = S.speed === 'instant' || document.visibilityState !== 'visible' ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduce) {
       place(x, y);
       return Promise.resolve();
@@ -489,8 +562,90 @@
     const out = r.top < 8 || r.bottom > innerHeight - 8 || r.left < 0 || r.right > innerWidth;
     if (out) {
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      // requestAnimationFrame never fires in a hidden tab; layout is synchronous
+      // there anyway, so just yield once.
+      if (document.visibilityState === 'visible') {
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      } else {
+        await new Promise((res) => setTimeout(res, 0));
+      }
     }
+  }
+
+  // ─────────────────────────────────────────────────────── hit testing ──
+  // A trusted click lands on whatever is on top at that point. If that is not
+  // the target (cookie banner, modal backdrop, sticky header), try other
+  // points on the target before giving up, and name what is in the way.
+  const PROBES = [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75],
+    [0.15, 0.15], [0.85, 0.15], [0.15, 0.85], [0.85, 0.85]];
+
+  function receivesClick(el, hit) {
+    if (!hit) return true; // outside the viewport: nothing to compare against
+    if (composedContains(el, hit) || composedContains(hit, el)) return true;
+    const label = hit.closest && hit.closest('label');
+    return !!(label && label.control === el);
+  }
+
+  function describe(el) {
+    const role = roleOf(el);
+    const { name } = nameOf(el, role);
+    return `[${refFor(el)}] ${role}${name ? ` "${trunc(name, 60)}"` : ''} <${el.tagName.toLowerCase()}>`;
+  }
+
+  function clickablePoint(el, ref) {
+    const r = el.getBoundingClientRect();
+    let firstHit = null;
+    for (const [fx, fy] of PROBES) {
+      const x = Math.round(clamp(r.left + r.width * fx, 1, innerWidth - 1));
+      const y = Math.round(clamp(r.top + r.height * fy, 1, innerHeight - 1));
+      const hit = deepElementFromPoint(x, y);
+      if (receivesClick(el, hit)) return { x, y, rect: r };
+      firstHit = firstHit || hit;
+    }
+    throw new Error(`ref ${ref} is covered by ${describe(firstHit)} — close or click that first, or pass trusted=false`);
+  }
+
+  // ──────────────────────────────────────────────────────────── frames ──
+  // Content scripts cannot ask which frameId an <iframe> element has. The SW
+  // works it out from each frame's index in window.frames ('linkFrames'). For
+  // iframes inside shadow DOM, which window.frames leaves out, the child posts
+  // its id to its parent window instead ('announce'), the parent matches
+  // event.source to one of its iframes and reports the link to the SW.
+  function frameElements() {
+    const els = [...document.querySelectorAll('iframe,frame')];
+    for (const sr of allShadowRoots()) els.push(...sr.querySelectorAll('iframe,frame'));
+    return els;
+  }
+
+  addEventListener('message', (e) => {
+    const d = e.data;
+    if (!d || typeof d.__gcWhoami !== 'number' || typeof d.nonce !== 'string' || !e.source) return;
+    const el = frameElements().find((f) => f.contentWindow === e.source);
+    if (!el) return;
+    S.frameIds.set(el, d.__gcWhoami);
+    chrome.runtime.sendMessage({ __gc: 'frame-link', child: d.__gcWhoami, nonce: d.nonce }).catch(() => {});
+  });
+
+  function frameIdsFor(refs) {
+    const out = {};
+    for (const ref of refs) {
+      const w = S.byRef.get(String(ref));
+      const el = w && w.deref();
+      out[ref] = (el && S.frameIds.get(el)) ?? -1;
+    }
+    return out;
+  }
+
+  // Position of a child frame's content box in this frame's viewport.
+  function frameOffset(frameId) {
+    const el = frameElements().find((f) => S.frameIds.get(f) === frameId);
+    if (!el) throw new Error(`frame ${frameId} not found in its parent — take a new snapshot`);
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return {
+      x: r.left + el.clientLeft + parseFloat(cs.paddingLeft || 0),
+      y: r.top + el.clientTop + parseFloat(cs.paddingTop || 0)
+    };
   }
 
   // ──────────────────────────────────────────────────────────── actions ──
@@ -680,10 +835,34 @@
   // Event-driven: re-check only when the DOM changes (coalesced), plus a slow
   // tick for CSS-only changes that mutate nothing. textContent is a cheap
   // pre-filter; innerText (which forces layout) only confirms a hit.
+  // Visible text node containing `text` somewhere in a shadow root.
+  function shadowHasText(sr, text) {
+    if (!sr.textContent.includes(text)) return false;
+    const w = document.createTreeWalker(sr, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      if (n.data.includes(text) && n.parentElement && visible(n.parentElement)) return true;
+    }
+    return false;
+  }
+
   function opWait({ text, selector, timeoutMs = 8000 } = {}) {
     return new Promise((resolve, reject) => {
       let done = false;
       let queued = false;
+      // Shadow roots are found lazily (only when the light DOM misses), at
+      // most every 400ms, and observed too: a document-level
+      // MutationObserver does not see changes inside them.
+      let roots = [];
+      let rootsAt = -1e9;
+      const watched = new WeakSet();
+      const shadowRoots = () => {
+        if (performance.now() - rootsAt > 400) {
+          roots = allShadowRoots();
+          rootsAt = performance.now();
+          for (const sr of roots) if (!watched.has(sr)) { watched.add(sr); mo.observe(sr, MO_OPTS); }
+        }
+        return roots;
+      };
       const finish = (fn, v) => {
         if (done) return;
         done = true;
@@ -696,13 +875,23 @@
         queued = false;
         if (done) return;
         if (selector) {
-          const el = document.querySelector(selector);
-          if (el && visible(el)) return finish(resolve, { found: 'selector', selector });
+          let el = document.querySelector(selector);
+          if (!el || !visible(el)) {
+            el = null;
+            for (const sr of shadowRoots()) {
+              const e = sr.querySelector(selector);
+              if (e && visible(e)) { el = e; break; }
+            }
+          }
+          if (el) return finish(resolve, { found: 'selector', selector });
         }
         if (text) {
           const b = document.body;
           if (b && b.textContent.includes(text) && b.innerText.includes(text)) {
             return finish(resolve, { found: 'text', text });
+          }
+          if (shadowRoots().some((sr) => shadowHasText(sr, text))) {
+            return finish(resolve, { found: 'text', text, inShadow: true });
           }
         }
       };
@@ -711,8 +900,9 @@
         queued = true;
         setTimeout(check, 40);
       };
+      const MO_OPTS = { subtree: true, childList: true, characterData: true, attributes: true };
       const mo = new MutationObserver(schedule);
-      mo.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+      mo.observe(document.documentElement, MO_OPTS);
       const slow = setInterval(schedule, 500);
       const timer = setTimeout(
         () => finish(reject, new Error(`timeout after ${timeoutMs}ms waiting for ${selector || text}`)),
@@ -765,23 +955,52 @@
       }
 
       // ── two-phase actions: the SW injects the real input over CDP ──
+      // noGlide: the element is in a child frame and the SW draws the cursor
+      // in the top frame instead, so only scroll and hit-test here.
       case 'approach': {
         const el = elFor(a.ref);
         await bringIntoView(el);
-        const { x, y, rect } = center(el);
+        const { x, y, rect } = clickablePoint(el, a.ref);
+        const out = {
+          x, y, left: rect.left, top: rect.top,
+          w: Math.round(rect.width), h: Math.round(rect.height), tag: el.tagName.toLowerCase()
+        };
+        if (a.noGlide) return out;
         await glideTo(x, y);
         showBox(rect, a.label || 'click');
         // The SW fires the real click right after we return; ripple with it.
         if (a.ripple) setTimeout(() => ripple(x, y), 15);
-        return { x, y, w: Math.round(rect.width), h: Math.round(rect.height), tag: el.tagName.toLowerCase() };
+        return out;
       }
       // Cursor at viewport coordinates: glide there, or jump (used per point while dragging).
       case 'cursor': {
         if (a.glide) await glideTo(a.x, a.y);
         else { ensureCursor(); place(a.x, a.y); }
+        if (a.box) showBox(a.box, a.label);
         if (a.ripple) ripple(a.x, a.y);
         return { x: a.x, y: a.y };
       }
+      case 'visibility':
+        return document.visibilityState;
+      case 'frameOffset':
+        return frameOffset(a.frameId);
+      case 'frameIdsFor':
+        return frameIdsFor(a.refs || []);
+      case 'linkFrames': {
+        // byIndex: { index in window.frames -> frameId }
+        const els = frameElements();
+        let linked = 0;
+        for (const [idx, id] of Object.entries(a.byIndex || {})) {
+          const w = window.frames[Number(idx)];
+          const el = w && els.find((f) => f.contentWindow === w);
+          if (el) { S.frameIds.set(el, id); linked++; }
+        }
+        return { linked };
+      }
+      case 'announce':
+        if (window.parent === window) return { top: true };
+        window.parent.postMessage({ __gcWhoami: S.frameId, nonce: a.nonce }, '*');
+        return { announced: S.frameId };
       case 'ripple': {
         ripple(a.x, a.y);
         return { ok: true };
@@ -790,8 +1009,10 @@
         const el = elFor(a.ref);
         await bringIntoView(el);
         const { x, y, rect } = center(el);
-        await glideTo(x, y);
-        showBox(rect, a.label || 'type');
+        if (!a.noGlide) {
+          await glideTo(x, y);
+          showBox(rect, a.label || 'type');
+        }
         el.focus({ preventScroll: true });
         if (a.clear) {
           if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
@@ -816,7 +1037,7 @@
       case 'rect': {
         const el = elFor(a.ref);
         const { x, y, rect } = center(el);
-        return { x, y, w: Math.round(rect.width), h: Math.round(rect.height) };
+        return { x, y, left: rect.left, top: rect.top, w: Math.round(rect.width), h: Math.round(rect.height) };
       }
 
       default:

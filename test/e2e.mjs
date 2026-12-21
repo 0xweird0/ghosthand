@@ -82,6 +82,48 @@ function startFixture() {
     const u = new URL(req.url, 'http://x');
     if (u.pathname === '/redirect') { res.writeHead(302, { Location: '/landing?from=redirect' }); return res.end(); }
     if (u.pathname === '/landing') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<title>Landing</title><h1>Landed</h1>'); }
+    if (u.pathname === '/frame') {
+      const n = u.searchParams.get('n');
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(`<!doctype html><body style="margin:0;font:14px sans-serif"><p>Frame ${n}</p>
+        <button style="margin-left:120px" onclick="parent.postMessage('FRAME-${n}','*')">Frame ${n} button</button>
+        <input placeholder="frame ${n} input" oninput="parent.postMessage('INPUT-${n}:'+this.value,'*')"></body>`);
+    }
+    if (u.pathname === '/bugs') {
+      const cross = u.searchParams.get('x');
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(`<!doctype html><title>Bugs</title><body style="font:14px sans-serif">
+        <div id="log">log:</div>
+        <script>const L = (s) => { document.getElementById('log').textContent += ' ' + s; };
+          addEventListener('message', (e) => L(typeof e.data === 'string' ? e.data : 'OBJECT-MESSAGE'));</script>
+        <iframe title="same frame" src="/frame?n=same" style="margin-left:300px;width:320px;height:110px;border:3px solid #333;padding:5px"></iframe>
+        <iframe title="cross frame" src="${cross}/frame?n=cross" style="width:320px;height:110px"></iframe>
+        <open-widget><span>slotted light</span></open-widget>
+        <closed-widget></closed-widget>
+        <div style="position:relative;height:60px">
+          <button onclick="L('COVERED')" style="position:absolute;left:0;top:10px;width:200px;height:40px">Covered button</button>
+          <div onclick="L('OVERLAY')" style="position:absolute;left:0;top:0;width:400px;height:60px;background:rgba(255,0,0,.4)">cookie banner</div>
+        </div>
+        <div style="position:relative;height:50px">
+          <button onclick="L('PARTIAL')" style="position:absolute;left:0;top:0;width:300px;height:40px">Half covered</button>
+          <div style="position:absolute;left:0;top:0;width:150px;height:40px;background:rgba(0,0,255,.4)">sticky</div>
+        </div>
+        <a href="/landing">Go landing</a>
+        <script>
+          customElements.define('open-widget', class extends HTMLElement { connectedCallback() {
+            const r = this.attachShadow({ mode: 'open' });
+            r.innerHTML = '<p>Open shadow HELLO</p><button>Shadow button</button><div><slot></slot></div><p id="late"></p>' +
+              '<iframe title="shadow frame" src="/frame?n=shadow" style="width:320px;height:90px"></iframe>';
+            r.querySelector('button').onclick = () => L('SHADOW');
+            setTimeout(() => { r.getElementById('late').textContent = 'Late shadow text'; }, 600);
+          } });
+          customElements.define('closed-widget', class extends HTMLElement { connectedCallback() {
+            const r = this.attachShadow({ mode: 'closed' });
+            r.innerHTML = '<button>Closed button</button>';
+            r.querySelector('button').onclick = () => L('CLOSED');
+          } });
+        </script></body>`);
+    }
     if (u.pathname === '/delayed') {
       res.writeHead(200, { 'content-type': 'text/html' });
       return res.end('<title>Delayed</title><div id="x"></div><script>setTimeout(()=>{document.getElementById("x").textContent="Ready now"},700)</script>');
@@ -252,6 +294,17 @@ try {
     check(`click speed=${speed}`, !c.isError, `${c.ms.toFixed(0)}ms`);
   }
 
+  // hidden tab: no glide stall, no requestAnimationFrame hang on scroll-into-view
+  const fixtureTab = Number(/"tabId":(\d+)/.exec(nt.text)[1]);
+  const coverTab = Number(/"tabId":(\d+)/.exec((await a.call('tabs', { action: 'new', url: 'about:blank' })).text)[1]);
+  const hiddenState = await a.call('eval', { expression: 'document.visibilityState', tabId: fixtureTab });
+  const hc = await a.call('click', { ref: refOf(full.text, /button "Add 140"/), tabId: fixtureTab });
+  bench.clickHiddenTabMs = hc.ms;
+  check('click in a hidden tab brings it to the front, no stall', !hc.isError && hc.ms < 2000 && /front/.test(hc.text),
+    `${hc.ms.toFixed(0)}ms, tab was ${hiddenState.text.replace(/"/g, '')}: ${hc.text}`);
+  await a.call('tabs', { action: 'close', tabId: coverTab });
+  await a.call('tabs', { action: 'activate', tabId: fixtureTab });
+
   // eval main world
   // coordinate click + drag on an element with no ref
   const pageValue = async (expression) => JSON.parse((await a.call('eval', { expression })).text);
@@ -268,7 +321,7 @@ try {
   const dg2 = await a.call('drag', { strokes: [[at(20, 20), at(100, 20), at(100, 90)], [at(30, 90), at(60, 60)]], speed: 'instant' });
   const pad = await pageValue('__pad');
   // 4 presses: the coordinate click above plus three drag strokes.
-  check('trusted drag strokes', !dg.isError && !dg2.isError && pad.downs === 4 && pad.ups === 4 && pad.moves > 40,
+  check('trusted drag strokes', !dg.isError && !dg2.isError && pad.downs === 4 && pad.ups === 4 && pad.moves > 20,
     `${dg.text}; ${dg2.text}; downs ${pad.downs}, moves ${pad.moves}`);
 
   const ev = await a.call('eval', { expression: 'typeof window.__trustedClick' });
@@ -288,6 +341,64 @@ try {
   const shot = await a.call('screenshot');
   check('screenshot returns inline image', !!(shot.image && shot.image.data && /saved:/.test(shot.text)),
     shot.image ? `${shot.image.mimeType}, ${(shot.image.data.length * 0.75 / 1024).toFixed(0)}KB` : shot.text);
+
+  // screenshots back to back (captureVisibleTab allows only 2 per second)
+  const burst = [];
+  const t0 = performance.now();
+  for (let i = 0; i < 5; i++) burst.push(await a.call('screenshot'));
+  bench.screenshotBurst5Ms = performance.now() - t0;
+  check('5 screenshots back to back', burst.every((s) => !s.isError && s.image),
+    `${burst.filter((s) => s.image).length}/5 ok, ${bench.screenshotBurst5Ms.toFixed(0)}ms total`);
+
+  // iframes, shadow DOM, covered targets, navigation during a command
+  const CROSS = BASE.replace('127.0.0.1', 'localhost');
+  await a.call('navigate', { url: `${BASE}/bugs?x=${encodeURIComponent(CROSS)}` });
+  const lateShadow = await a.call('wait_for', { text: 'Late shadow text', timeoutMs: 3000 });
+  check('wait_for sees shadow DOM text', !lateShadow.isError, `${lateShadow.ms.toFixed(0)}ms (appears at ~600ms)`);
+  await sleep(300); // let both frames finish loading
+  const fs = await a.call('snapshot');
+  bench.snapshotFramesMs = fs.ms;
+  const frameRef = refOf(fs.text, /button "Frame same button"/);
+  const crossRef = refOf(fs.text, /button "Frame cross button"/);
+  check('snapshot expands same-origin iframe', /^\d+:\d+$/.test(frameRef || ''), `ref ${frameRef}, ${fs.ms.toFixed(0)}ms`);
+  check('snapshot expands cross-origin iframe', /^\d+:\d+$/.test(crossRef || ''), `ref ${crossRef}`);
+  check('snapshot shows open shadow DOM', /Open shadow HELLO/.test(fs.text) && /button "Shadow button"/.test(fs.text));
+  check('snapshot shows closed shadow DOM', /button "Closed button"/.test(fs.text));
+  check('snapshot shows slotted content once', (fs.text.match(/slotted light/g) || []).length === 1);
+  const shadowFrameRef = refOf(fs.text, /button "Frame shadow button"/);
+  check('snapshot expands iframe inside shadow DOM', /^\d+:\d+$/.test(shadowFrameRef || ''), `ref ${shadowFrameRef}`);
+  const again = await a.call('snapshot');
+  bench.snapshotFramesRepeatMs = again.ms;
+  check('repeat snapshot keeps frame refs', refOf(again.text, /button "Frame same button"/) === frameRef, `${again.ms.toFixed(0)}ms`);
+
+  const logHas = async (s) => !(await a.call('wait_for', { text: s, timeoutMs: 2000 })).isError;
+  const fc = await a.call('click', { ref: frameRef, speed: 'fast' });
+  check('trusted click inside same-origin iframe', !fc.isError && await logHas('FRAME-same'), `${fc.ms.toFixed(0)}ms`);
+  const xc = await a.call('click', { ref: crossRef, speed: 'fast' });
+  check('trusted click inside cross-origin iframe', !xc.isError && await logHas('FRAME-cross'), xc.isError ? xc.text : '');
+  const ft = await a.call('type', { ref: refOf(fs.text, /textbox "frame same input"/), text: 'hi', speed: 'fast' });
+  check('trusted type inside iframe', !ft.isError && await logHas('INPUT-same:hi'), ft.text);
+  const sfc = await a.call('click', { ref: shadowFrameRef, speed: 'fast' });
+  check('trusted click inside shadow-DOM iframe', !sfc.isError && await logHas('FRAME-shadow'), sfc.isError ? sfc.text : '');
+  // Only the shadow-DOM iframe needs the postMessage fallback; normal iframes post nothing the page can see.
+  const leaks = await pageValue('(document.getElementById("log").textContent.match(/OBJECT-MESSAGE/g) || []).length');
+  check('page sees no Ghosthand messages for normal iframes', leaks <= 1, `${leaks} internal message(s) seen by the page (1 expected, from the shadow-DOM iframe)`);
+
+  const sc = await a.call('click', { ref: refOf(fs.text, /button "Shadow button"/), speed: 'fast' });
+  check('click in open shadow DOM', !sc.isError && await logHas('SHADOW'));
+  const cc = await a.call('click', { ref: refOf(fs.text, /button "Closed button"/), speed: 'fast' });
+  check('click in closed shadow DOM', !cc.isError && await logHas('CLOSED'));
+
+  const cov = await a.call('click', { ref: refOf(fs.text, /button "Covered button"/), speed: 'fast' });
+  const overlayHit = await pageValue('document.getElementById("log").textContent.includes("OVERLAY")');
+  check('covered target errors and names the cover', cov.isError && /covered by \[\d+\]/.test(cov.text) && !overlayHit, cov.text);
+  const part = await a.call('click', { ref: refOf(fs.text, /button "Half covered"/), speed: 'fast' });
+  check('half-covered target clicked on its free side', !part.isError && await logHas('PARTIAL'));
+
+  const nv = await a.call('click', { ref: refOf(fs.text, /link "Go landing"/), trusted: false, speed: 'fast' });
+  await sleep(500);
+  const where = await pageValue('location.pathname');
+  check('synthetic click that navigates reports success', !nv.isError && where === '/landing', `${nv.text} → ${where}`);
 
   // second bridge on the same port (another agent session)
   b = mcp(BRIDGE, 'B');

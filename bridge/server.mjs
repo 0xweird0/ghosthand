@@ -375,7 +375,8 @@ const TOOLS = [
       'Read the page as a compact text tree of ref-addressable nodes: `[ref] role "name" state`. ' +
       'Refs are what click/type/hover take and stay valid until the page navigates. ' +
       'Use mode="interactive" for a much smaller list of just actionable elements + headings, ' +
-      'and viewportOnly=true to skip what is off-screen.',
+      'and viewportOnly=true to skip what is off-screen. Shadow DOM is included, and iframes are expanded ' +
+      'under their iframe line with frame-prefixed refs like "123:4", which every tool accepts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -391,6 +392,8 @@ const TOOLS = [
   {
     name: 'click',
     description: 'Move the virtual cursor to an element and click it with real CDP input (trusted). Set trusted=false for synthetic DOM events. ' +
+      'If another element covers the target (cookie banner, modal), it errors and names the covering element\'s ref instead of clicking it. ' +
+      'A background tab is brought to the front first, since Chrome holds back trusted mouse input for hidden tabs. ' +
       'For things without a ref (canvas, game boards, maps) pass viewport coordinates x and y instead.',
     inputSchema: {
       type: 'object',
@@ -512,7 +515,7 @@ const TOOLS = [
   },
   {
     name: 'wait_for',
-    description: 'Wait until text appears or a selector matches and is visible.',
+    description: 'Wait until text appears or a selector matches and is visible (shadow DOM included).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -604,15 +607,15 @@ async function runTool(name, args) {
     }
     case 'click': {
       const r = await request('click', args);
-      return text(`clicked ${r.clicked} <${r.tag}>${r.text ? ` "${r.text}"` : ''}`);
+      return text(`clicked ${r.clicked}${r.tag ? ` <${r.tag}>` : ''}${r.text ? ` "${r.text}"` : ''}${r.navigated ? ' — the page navigated' : ''}${r.broughtToFront ? ' (brought the tab to the front first)' : ''}`);
     }
     case 'drag': {
       const r = await request('drag', args, 120000);
-      return text(`dragged ${r.strokes} stroke${r.strokes === 1 ? '' : 's'} (${r.points} points)`);
+      return text(`dragged ${r.strokes} stroke${r.strokes === 1 ? '' : 's'} (${r.points} points)${r.broughtToFront ? ' (brought the tab to the front first)' : ''}`);
     }
     case 'type': {
       const r = await request('type', args);
-      return text(`typed ${r.typed} chars into <${r.into}>${r.submit ? ' and submitted' : ''}`);
+      return text(`typed ${r.typed} chars${r.into ? ` into <${r.into}>` : ''}${r.submit ? ' and submitted' : ''}${r.navigated ? ' — the page navigated' : ''}`);
     }
     case 'key':
       return text(JSON.stringify(await request('key', args)));

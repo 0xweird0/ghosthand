@@ -222,13 +222,16 @@ agent ──MCP/stdio──> bridge ──ws://127.0.0.1:8765──> service wor
                                                                         └─ type / key / scroll
 ```
 
-- **Reading:** the content script turns the visible DOM into a compact tree.
-  `mode: "interactive"` returns only actionable elements and headings, and
-  `viewportOnly: true` skips off-screen content.
+- **Reading:** the content script turns the visible DOM into a compact tree, shadow DOM
+  included. Iframes, cross-origin ones too, are expanded under their iframe line with
+  refs like `123:4`. `mode: "interactive"` returns only actionable elements and headings,
+  and `viewportOnly: true` skips off-screen content.
 - **Cursor:** an SVG arrow in a shadow root that ignores pointer events, so it never
   blocks the page.
 - **Input:** sent through `chrome.debugger`. If the debugger can't attach, Ghosthand falls
-  back to synthetic DOM events and reports `trusted: false`.
+  back to synthetic DOM events and reports `trusted: false`. Before a trusted click it
+  checks what is actually on top at that point: if a banner or modal covers the target,
+  it errors and names the covering element's ref instead of clicking the wrong thing.
 
 The architecture was informed by studying the Claude for Chrome extension. This is an
 independent implementation with no code copied, and it is not affiliated with Anthropic.
@@ -236,7 +239,9 @@ independent implementation with no code copied, and it is not affiliated with An
 ## Limits
 
 - Refs belong to one page load. Take a new snapshot after navigating.
-- Iframes are listed, but their contents are not included in the page snapshot.
+- Chrome holds back trusted mouse input for background tabs, so a click or drag brings
+  its tab to the front first, as a screenshot does. Reading, typing and keys work in the
+  background.
 - Browser pages such as `chrome://` and the Chrome Web Store can't be read or controlled.
 - Screenshots are saved in the system temp folder under `ghosthand/shots` (newest 40, up to 6 hours).
 - Several agent sessions can share one browser. The first bridge owns the port and the
